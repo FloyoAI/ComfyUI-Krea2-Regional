@@ -175,16 +175,17 @@ from collections import OrderedDict as _OrderedDict
 
 _LORA_SD_CACHE: "_OrderedDict[tuple, dict]" = _OrderedDict()
 
-# Bounds are generous by default: evicting a LoRA means re-reading hundreds
-# of MB from disk on the next run that wants it, which shows up as slow
-# "prep" time. Override via environment if RAM is tight:
-#   KREA2_LORA_CACHE_MAX  (entries, default 24)
-#   KREA2_LORA_CACHE_GB   (total size, default 12)
+# Evicting a LoRA means re-reading hundreds of MB from disk on the next run
+# that wants it, which shows up as slow "prep" time. Override via environment:
+#   KREA2_LORA_CACHE_MAX  (entries, default 8)
+#   KREA2_LORA_CACHE_GB   (total size, default 2)
+# FLOYO: was 24 entries and 12 GB. Our workers are shared and this cache is
+# outside ComfyUI's memory management, so it stays small.
 import os as _os
 
-_LORA_CACHE_MAX = max(int(_os.environ.get("KREA2_LORA_CACHE_MAX", 24)), 1)
+_LORA_CACHE_MAX = max(int(_os.environ.get("KREA2_LORA_CACHE_MAX", 8)), 1)
 _LORA_CACHE_BYTES = int(
-    float(_os.environ.get("KREA2_LORA_CACHE_GB", 12)) * (1 << 30))
+    float(_os.environ.get("KREA2_LORA_CACHE_GB", 2)) * (1 << 30))
 
 
 def _sd_nbytes(sd):
@@ -351,6 +352,41 @@ def normalize_builder_state(raw):
     return out
 
 
+# FLOYO: how a trainer starts a layer name -> how ComfyUI's LoRA loader starts
+# it. The Regional Detailer loads LoRAs with that loader, so a file must have
+# names it knows. "base_model.model." is what fal's Krea 2 trainer writes.
+_LORA_NAME_STARTS = (
+    ("base_model.model.", "diffusion_model."),
+    ("transformer.", "diffusion_model."),
+    ("model.", "diffusion_model."),
+    ("lora_transformer_", "lora_unet_"),
+)
+
+
+def _comfy_lora_name(key: str) -> str:
+    for theirs, ours in _LORA_NAME_STARTS:
+        if key.startswith(theirs):
+            return ours + key[len(theirs):]
+    return key
+
+
+def _load_lora_file(path: str):
+    """Read a LoRA file, with layer names that ComfyUI knows."""
+    import comfy.utils
+
+    sd = comfy.utils.load_torch_file(path, safe_load=True)
+    return {_comfy_lora_name(k): v for k, v in sd.items()}
+
+
+def _lora_does_not_fit(label: str):
+    """FLOYO: the error for a LoRA that would change nothing. Such a LoRA was
+    skipped with a line in the server log, and the run "succeeded"."""
+    return ValueError(
+        f'LoRA "{label}" has no layer that can be used on Krea 2, so it would '
+        "change nothing. Pick a LoRA that was trained for Krea 2 and saved as "
+        "a normal LoRA or LoKr.")
+
+
 def _resolve_lora_name(name: str):
     """Fuzzy-match a tag/rule name against files in models/loras."""
     import folder_paths
@@ -370,19 +406,23 @@ def _resolve_lora_name(name: str):
     subs = [c for c in candidates if base in c.replace("\\", "/").lower()]
     if len(subs) == 1:
         return subs[0]
-    return None
+    # FLOYO: this returned None and the LoRA was skipped with a line in the
+    # server log, so the run "succeeded" with a picture without the LoRA.
+    fits = stems.get(base) or subs
+    if fits:
+        shown = ", ".join(fits[:5]) + (", ..." if len(fits) > 5 else "")
+        raise ValueError(f'LoRA "{name}" fits more than one file: {shown}. '
+                         "Pick the one you want from the LoRA list.")
+    raise ValueError(f'LoRA "{name}" was not found. Pick it again from the '
+                     "LoRA list. If it is your own LoRA, check that the file "
+                     "is still in models/loras in your files.")
 
 
 def _load_lora_entry(name: str, strength: float):
-    """-> {"sd", "strength", "label"} (Krea2ApplyRegional's format) or None."""
+    """-> {"sd", "strength", "label"} (Krea2ApplyRegional's format)."""
     import folder_paths
-    import comfy.utils
 
     resolved = _resolve_lora_name(name)
-    if resolved is None:
-        logging.warning("[Krea2Regional] lora '%s' not found in models/loras "
-                        "(or ambiguous) — skipped.", name)
-        return None
     import os
 
     path = folder_paths.get_full_path_or_raise("loras", resolved)
@@ -396,7 +436,7 @@ def _load_lora_entry(name: str, strength: float):
         # evict stale entries for this file (edited/replaced on disk)
         for k in [k for k in _LORA_SD_CACHE if k[0] == path]:
             del _LORA_SD_CACHE[k]
-        sd = comfy.utils.load_torch_file(path, safe_load=True)
+        sd = _load_lora_file(path)
         _LORA_SD_CACHE[key] = sd
         _cache_evict()
     else:

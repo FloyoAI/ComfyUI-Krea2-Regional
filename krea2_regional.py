@@ -35,6 +35,11 @@ import comfy.patcher_extension
 import comfy.utils
 from comfy.patcher_extension import WrappersMP
 
+try:
+    from .caption_utils import _load_lora_file, _lora_does_not_fit
+except ImportError:  # standalone (tests)
+    from caption_utils import _load_lora_file, _lora_does_not_fit
+
 BUNDLE_KEY = "krea2_regional"
 CONSUMED_KEY = "krea2_regional_consumed"
 
@@ -77,6 +82,7 @@ _PREFIXES = (
     "model.",
     "lora_unet_",
     "lora_transformer_",
+    "lycoris_",
 )
 
 
@@ -263,8 +269,18 @@ def _patched_linear(base: torch.nn.Module) -> torch.nn.Module:
     return patched
 
 
+def _diffusers_names(diffusion_model) -> dict[str, str]:
+    """FLOYO: many trainers save the diffusers layer names, for example
+    "transformer_blocks.0.attn.to_q" for "blocks.0.attn.wq". This is the table
+    that ComfyUI's own LoRA loader uses: diffusers name -> name in the model."""
+    layers = len(getattr(diffusion_model, "blocks", ()))
+    table = comfy.utils.krea2_to_diffusers({"layers": layers})
+    return {theirs[:-len(".weight")]: ours[:-len(".weight")]
+            for theirs, ours in table.items()}
+
+
 def _inject_lora(model_patcher, lora_sd: dict, uid: str, strength: float,
-                 unmaskable: str = "skip") -> int:
+                 unmaskable: str = "skip", label: str = "") -> int:
     """Attach one LoRA (as adapter `uid`) onto the DiT block Linears.
 
     Keys that hit layers OUTSIDE the token sequence (tmlp/tproj timestep
@@ -290,6 +306,11 @@ def _inject_lora(model_patcher, lora_sd: dict, uid: str, strength: float,
                                 "last")):
                 lookup[name] = name
                 lookup[name.replace(".", "_")] = name
+
+    for theirs, ours in _diffusers_names(diffusion_model).items():
+        for table in (lookup, full_lookup):
+            if ours in table:
+                table[theirs] = table[theirs.replace(".", "_")] = ours
 
     patched, skipped = 0, []
     global_keys: dict[str, str] = {}
@@ -345,6 +366,8 @@ def _inject_lora(model_patcher, lora_sd: dict, uid: str, strength: float,
             "(e.g. %s) — is this a Krea 2 LoRA?", uid, len(skipped),
             skipped[:3]
         )
+    if not patched and not global_keys:
+        raise _lora_does_not_fit(label or uid)
     return patched
 
 
@@ -1121,7 +1144,7 @@ class Krea2LoRA:
         import folder_paths
 
         path = folder_paths.get_full_path_or_raise("loras", lora_name)
-        sd = comfy.utils.load_torch_file(path, safe_load=True)
+        sd = _load_lora_file(path)
         entry = {"sd": sd, "strength": strength, "label": lora_name}
         return (list(prev_loras or []) + [entry],)
 
@@ -1337,7 +1360,8 @@ class Krea2ApplyRegional:
         lora_specs = []
         for entry in (base_loras or []):
             uid = f"k2r{next(_UID)}"
-            n = _inject_lora(m, entry["sd"], uid, entry["strength"])
+            n = _inject_lora(m, entry["sd"], uid, entry["strength"],
+                             label=entry["label"])
             logging.info("[Krea2Regional] base lora '%s': %d layers",
                          entry["label"], n)
             lora_specs.append({"uid": uid, "weight": 1.0, "seg": None,
@@ -1346,7 +1370,8 @@ class Krea2ApplyRegional:
             for entry in region["loras"]:
                 uid = f"k2r{next(_UID)}"
                 n = _inject_lora(m, entry["sd"], uid, entry["strength"],
-                                 unmaskable=unmaskable_layers)
+                                 unmaskable=unmaskable_layers,
+                                 label=entry["label"])
                 logging.info("[Krea2Regional] region %d lora '%s': %d layers",
                              ridx, entry["label"], n)
                 lora_specs.append({"uid": uid, "weight": 1.0, "seg": ridx + 1,
