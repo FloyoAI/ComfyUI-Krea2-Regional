@@ -22,17 +22,21 @@ const S = {
            borderRadius: "3px", fontSize: "11px" },
 };
 
+// FLOYO: /models/loras lists only the shared LoRAs. A team's own LoRAs are in
+// the node definitions, so take the list of the normal LoRA loader. The canvas
+// has it in memory and reads it again after an upload.
+function lorasOfNormalLoader(defs) {
+    const def = defs?.LoraLoader ??
+        window.LiteGraph?.registered_node_types?.LoraLoader?.nodeData;
+    const spec = def?.input?.required?.lora_name;
+    const list = Array.isArray(spec?.[0]) ? spec[0] : spec?.[1]?.options;
+    return Array.isArray(list) ? list.map(String) : null;
+}
+
 let LORA_LIST = null;
-async function loraList(force) {
+async function loraList(force, defs) {
     if (LORA_LIST && !force) return LORA_LIST;
-    let list = null;
-    try {
-        const r = await api.fetchApi("/models/loras");
-        if (r.ok) {
-            const j = await r.json();
-            list = Array.isArray(j) ? j.map((x) => x?.name ?? x) : [];
-        }
-    } catch (e) { /* fall through */ }
+    let list = lorasOfNormalLoader(defs);
     if (!list?.length) {
         try {
             const r = await api.fetchApi(
@@ -47,6 +51,68 @@ async function loraList(force) {
     else if (!LORA_LIST) LORA_LIST = list || [];
     return LORA_LIST;
 }
+
+// The LoRA file that a name in the Builder means: the same match as
+// _resolve_lora_name in caption_utils.py. null when none or several fit.
+function loraFile(name) {
+    const norm = (n) => n.replace(/\\/g, "/").toLowerCase();
+    const stem = (n) => norm(n).split("/").pop().replace(/\.[^.]*$/, "");
+    const all = LORA_LIST || [];
+    const want = norm(name), base = stem(name);
+    const exact = all.find((n) => norm(n) === want ||
+                                  norm(n) === want + ".safetensors");
+    if (exact) return exact;
+    const same = all.filter((n) => stem(n) === base);
+    const fits = same.length ? same : all.filter((n) => norm(n).includes(base));
+    return fits.length === 1 ? fits[0] : null;
+}
+
+// Every LoRA file that a Builder uses: its rows and the <lora:...> tags typed
+// into a region prompt.
+function builderLoraFiles(regionsData) {
+    let state = null;
+    try { state = JSON.parse(regionsData || "{}"); } catch (e) { /* empty */ }
+    const list = (v) => (Array.isArray(v) ? v : []);
+    const names = list(state?.base_loras).map((l) => l?.name);
+    for (const r of list(state?.regions)) {
+        names.push(...list(r?.loras).map((l) => l?.name));
+        for (const m of String(r?.desc || "").matchAll(
+                /<lora:([^:>]+?)(?::[-\d.]+)?>/gi))
+            names.push(m[1]);
+    }
+    const files = new Set();
+    for (const n of names) {
+        const name = String(n || "").trim();
+        if (!name || name.toLowerCase() === "none") continue;
+        const file = loraFile(name) ??
+            (/\.(safetensors|pt|pth|ckpt|bin)$/i.test(name) ? name : null);
+        if (file) files.add(file);
+    }
+    return [...files];
+}
+
+// FLOYO: Floyo fetches a run's files, and checks a team's model rules, by the
+// values that are a file name on their own. The Builder keeps its LoRA names
+// inside regions_data, so a team's own LoRA never reached the run. Name each
+// LoRA once more in an input of its own. The node does not declare these
+// inputs, so ComfyUI skips them.
+const graphToPrompt = app.graphToPrompt;
+app.graphToPrompt = async function (...args) {
+    const res = await graphToPrompt.apply(this, args);
+    try {
+        const builders = Object.values(res?.output || {}).filter(
+            (n) => n?.class_type === "Krea2RegionalBuilder" &&
+                   typeof n.inputs?.regions_data === "string");
+        if (builders.length) await loraList();
+        for (const n of builders)
+            builderLoraFiles(n.inputs.regions_data).forEach((file, i) => {
+                n.inputs["floyo_lora_" + (i + 1)] = file;
+            });
+    } catch (e) {
+        console.error("[Krea2Regional] could not name the LoRA files", e);
+    }
+    return res;
+};
 
 let LPOP = null;
 function loraPopup() {
@@ -451,10 +517,9 @@ class Builder {
                 this.commit();
                 this.relayout();
             }, "clear ALL prompts, regions, and base loras"),
-            mkBtn("Caption", () => this.runCaption(),
-                  "run ONLY the connected captioner and import its output"),
-            mkBtn("Grab BG", () => this.grabBG(),
-                  "use the most recent generated image as the background"),
+            // FLOYO: no "Caption" and "Grab BG" buttons. They call /prompt and
+            // /history, which Floyo does not open to the canvas. A captioner
+            // wired into import_json still works with Run.
             el("span", { opacity: 0.6, marginLeft: "4px",
                          fontSize: "11px" }, { textContent: "BG" }),
             this.bgShow, this.bgSlider, this.popBtn, this.count,
@@ -1528,18 +1593,10 @@ class Builder {
         num.onchange = () => {
             list[idx].strength = parseFloat(num.value) || 1.0; onchange();
         };
-        const info = el("button", S.btn, { textContent: "ⓘ",
-                          title: "trained tags + info" });
-        const openInfo = (ev) => {
-            ev.preventDefault();
-            const nm = list[idx].name;
-            if (nm) this.showLoraInfo(nm);
-        };
-        info.onclick = openInfo;
-        inp.oncontextmenu = openInfo;
+        // FLOYO: no LoRA info button, see __init__.py.
         const del = el("button", S.btn, { textContent: "✕" });
         del.onclick = () => { list.splice(idx, 1); onchange(true); };
-        row.append(box, num, info, del);
+        row.append(box, num, del);
         return row;
     }
 
@@ -1901,6 +1958,21 @@ function attachNormalBuilder(node, source) {
     }
 }
 
+// FLOYO: after Undo the canvas builds the node again with the same id, but
+// frontends before 1.61 leave the old node's editor on the screen. It looks
+// alive, and everything done in it is lost. Put the new editor in its place.
+const LAST_EDITOR = new Map();  // node id -> editor element last added for it
+function showEditor(node) {
+    const host = node.k2b?.host;
+    if (!host) return;
+    const old = LAST_EDITOR.get(String(node.id))?.deref();
+    LAST_EDITOR.set(String(node.id), new WeakRef(host));
+    if (!old || old === host) return;
+    requestAnimationFrame(() => {
+        if (old.isConnected && !host.isConnected) old.replaceWith(host);
+    });
+}
+
 app.registerExtension({
     name: "krea2.regional.builder.recovery",
     async init() {
@@ -1913,8 +1985,8 @@ app.registerExtension({
         for (const node of app.graph?._nodes || [])
             attachNormalBuilder(node, "setup-existing-node");
     },
-    async refreshComboInNodes() {
-        await loraList(true);
+    async refreshComboInNodes(defs) {
+        await loraList(true, defs);
         for (const inst of BUILDER_INSTANCES)
             try { inst.refreshPanels(); inst.redraw(); } catch (e) { /**/ }
     },
@@ -1932,6 +2004,11 @@ app.registerExtension({
         nodeType.prototype.onNodeCreated = function () {
             onCreated?.apply(this, arguments);
             attachNormalBuilder(this, "onNodeCreated");
+        };
+        const onAdded = nodeType.prototype.onAdded;
+        nodeType.prototype.onAdded = function () {
+            onAdded?.apply(this, arguments);
+            showEditor(this);
         };
         const onExecuted = nodeType.prototype.onExecuted;
         nodeType.prototype.onExecuted = function (msg) {
