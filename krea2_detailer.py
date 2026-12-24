@@ -38,8 +38,10 @@ import nodes
 
 try:
     from .caption_utils import _grow_feather
+    from .krea2_regional import BUNDLE_KEY, _apply_to_whole_picture
 except ImportError:  # direct script execution / tests
     from caption_utils import _grow_feather
+    from krea2_regional import BUNDLE_KEY, _apply_to_whole_picture
 
 
 def _mask_bbox(mask, thresh=0.5):
@@ -410,6 +412,11 @@ class Krea2RegionalDetailer:
                auto_face_bbox_frac=0.18, auto_skip_bbox_frac=0.60,
                head_height_frac=0.38):
 
+        if BUNDLE_KEY in model.model_options.get("transformer_options", {}):
+            # FLOYO: it would run with the regions of the whole picture
+            raise ValueError(
+                "Connect the base MODEL to the Regional Detailer: the one that "
+                "goes into Krea2 Apply Regional, not the one that comes out.")
         B, H, W, _ = image.shape
         union = torch.zeros(B, H, W)
         if not regions or denoise <= 0.0:
@@ -528,14 +535,11 @@ class Krea2RegionalDetailer:
                     m_model = _apply_crop_shift(m_model, tw, th)
                 # region LoRAs, applied plainly (single-subject crop)
                 for e in reg.get("loras") or []:
-                    try:
-                        m_model = comfy.sd.load_lora_for_models(
-                            m_model, None, e["sd"],
-                            float(e.get("strength", 1.0)), 0.0)[0]
-                    except Exception as err:
-                        logging.warning(
-                            "[Krea2Detailer] lora '%s' failed to apply: %s",
-                            e.get("label", "?"), err)
+                    # FLOYO: a LoRA that fails or does not fit stops the run.
+                    # It was skipped with a line in the server log.
+                    m_model = _apply_to_whole_picture(
+                        m_model, e["sd"], e.get("strength", 1.0),
+                        e.get("label", "?"))
 
                 pos = [[cond, dict(base_dict)]]
                 neg = negative

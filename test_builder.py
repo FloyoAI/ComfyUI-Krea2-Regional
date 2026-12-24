@@ -119,7 +119,7 @@ extra = [{"sd": {}, "strength": 1.0, "label": "turbo"}]
 out5 = B(base_prompt="p", regions_data=json.dumps(state),
          prev_regions=manual, extra_base_loras=extra)
 assert len(out5["result"][0]) == 3
-assert out5["result"][2][0]["label"] == "turbo"
+assert [e["label"] for e in out5["result"][2]] == ["mychar.safetensors", "turbo"]
 print("5) merge inputs: ok")
 
 # ---- 6. text-type regions render as `the text "..."` prompts

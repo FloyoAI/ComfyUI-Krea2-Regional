@@ -1,5 +1,7 @@
 # ComfyUI-Krea2-Regional
 
+> **Floyo fork** of [januspluto/ComfyUI-Krea2-Regional](https://github.com/januspluto/ComfyUI-Krea2-Regional). What it changes is in the [changelog](CHANGELOG.md) under "1.2.1.1 (Floyo)". On Floyo there is no Caption button, no Grab BG button and no LoRA info panel.
+
 ## DynamicVRAM safety
 
 `Krea 2 - Apply Regional` defaults to **regional safe** model management. If

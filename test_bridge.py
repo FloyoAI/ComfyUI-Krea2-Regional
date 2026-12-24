@@ -191,11 +191,14 @@ d = (regions4[0]["mask"] - regions[0]["mask"]).abs().mean()
 assert d < 0.01, f"absolute+xy must reproduce the same masks, diff={d}"
 print("12) absolute pixels + xy order: ok")
 
-# ---- 13. unresolvable / ambiguous lora names skip gracefully
-r13, _, bl13, *_ = node.build(
-    MockClip(), json.dumps(cap2), W, H, 0, 0, "normalized", "yx",
-    "wizard => does_not_exist @ 1.0", True, True, False, "", "", "")
-assert r13[1]["loras"] == [], "missing lora must be skipped, not crash"
-print("13) missing-lora tolerance: ok")
+# ---- 13. FLOYO: an unresolvable lora name is an error, not a silent skip
+try:
+    node.build(
+        MockClip(), json.dumps(cap2), W, H, 0, 0, "normalized", "yx",
+        "wizard => does_not_exist @ 1.0", True, True, False, "", "", "")
+    raise AssertionError("missing lora must stop the run")
+except ValueError as e:
+    assert "does_not_exist" in str(e), e
+print("13) missing lora stops the run: ok")
 
 print("\nall bridge tests passed (incl. lora assignment)")

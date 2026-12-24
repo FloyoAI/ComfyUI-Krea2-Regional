@@ -19,11 +19,9 @@ NODE_DISPLAY_NAME_MAPPINGS = {**NODE_DISPLAY_NAME_MAPPINGS,
                               **BRIDGE_NODE_DISPLAY_NAME_MAPPINGS,
                               **DETAILER_NODE_DISPLAY_NAME_MAPPINGS}
 
-try:  # registers HTTP routes for the builder's LoRA info panel
-    from . import server_routes  # noqa: F401
-except Exception as _e:  # never block node loading on route registration
-    import logging
-    logging.warning("[Krea2Regional] server routes unavailable: %s", _e)
+# FLOYO: server_routes is not imported, so this pack adds no HTTP route. The
+# route served the LoRA info panel, and our editor servers hold empty files in
+# place of the LoRAs, so it could only answer "no tags".
 
 WEB_DIRECTORY = "./web/js"
 

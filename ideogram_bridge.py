@@ -18,13 +18,15 @@ import torch
 try:
     from .caption_utils import (
         _base_prompt, _bbox_to_frac, _element_prompt, _encode,
-        _extract_lora_tags, _load_lora_entry, _loads_caption,
-        _loras_for_region, _parse_lora_map, _rect_mask)
+        _extract_lora_tags, _load_lora_entry, _read_caption,
+        _lora_without_region, _loras_for_region, _note_base_loras,
+        _parse_lora_map, _rect_mask)
 except ImportError:  # standalone (tests)
     from caption_utils import (
         _base_prompt, _bbox_to_frac, _element_prompt, _encode,
-        _extract_lora_tags, _load_lora_entry, _loads_caption,
-        _loras_for_region, _parse_lora_map, _rect_mask)
+        _extract_lora_tags, _load_lora_entry, _read_caption,
+        _lora_without_region, _loras_for_region, _note_base_loras,
+        _parse_lora_map, _rect_mask)
 
 
 class Krea2RegionsFromIdeogram:
@@ -105,8 +107,19 @@ class Krea2RegionsFromIdeogram:
         base_rules = [(n, s) for m, n, s in rules if m.lower() == "base"]
         region_rules = [(m, n, s) for m, n, s in rules if m.lower() != "base"]
 
-        cap = _loads_caption(caption_json)
+        used = set()
+
+        def check_rules():
+            """FLOYO: a rule that fits no region is a mistake, not a no-op."""
+            for rule in region_rules:
+                if rule not in used:
+                    raise _lora_without_region([rule[1]], (
+                        f'the lora_map rule "{rule[0]}" fits no region. Check '
+                        "it against the descriptions in the caption."))
+
+        cap = _read_caption(caption_json)
         if cap is None:
+            check_rules()
             # not JSON -> treat the whole string as a plain base prompt
             clean, base_tags = _extract_lora_tags(caption_json)
             base_text = " ".join(
@@ -121,7 +134,8 @@ class Krea2RegionsFromIdeogram:
                 entry = _load_lora_entry(name, s)
                 if entry:
                     base_loras.append(entry)
-            return (list(prev_regions or []), _encode(clip, base_text),
+            return (list(prev_regions or []),
+                    _note_base_loras(_encode(clip, base_text), [], base_loras),
                     base_loras, torch.zeros(1, height, width), base_text, "")
 
         cd = cap.get("compositional_deconstruction") or {}
@@ -145,15 +159,20 @@ class Krea2RegionsFromIdeogram:
             clean_desc, tags = _extract_lora_tags(raw_desc)
             el = dict(el, desc=clean_desc)
             prompt = _element_prompt(el, include_palettes)
-            if not prompt:
-                continue
             frac = _bbox_to_frac(el.get("bbox"), coord_mode, bbox_order,
                                  width, height)
+            if tags and (not prompt or frac is None):
+                raise _lora_without_region([n for n, _ in tags], (
+                    "its part of the caption has no description, or no box "
+                    "inside the picture. Add them, or use a lora_map rule."))
+            if not prompt:
+                continue
             if frac is None:
                 if include_unplaced_in_base:
                     unplaced.append(prompt)
                 continue
-            loras = _loras_for_region(ridx, clean_desc, tags, region_rules)
+            loras = _loras_for_region(ridx, clean_desc, tags, region_rules,
+                                      used)
             if region_append.strip():
                 prompt = prompt + ", " + region_append.strip()
             mask = _rect_mask(frac, width, height, grow_px, feather_px)
@@ -164,6 +183,7 @@ class Krea2RegionsFromIdeogram:
                                 for e in loras)
             region_texts.append((prompt + " " + tag_note).strip())
             ridx += 1
+        check_rules()
 
         base_text = _base_prompt(cap, unplaced, base_prepend, base_append,
                                  include_style_in_base) or "an image"
@@ -178,7 +198,8 @@ class Krea2RegionsFromIdeogram:
         all_regions = list(prev_regions or []) + regions
         mask_batch = (torch.stack(masks) if masks
                       else torch.zeros(1, height, width))
-        return (all_regions, base_cond, base_loras, mask_batch, base_text,
+        return (all_regions, _note_base_loras(base_cond, regions, base_loras),
+                base_loras, mask_batch, base_text,
                 "\n".join(region_texts))
 
 

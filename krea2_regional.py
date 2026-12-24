@@ -27,13 +27,21 @@ import copy
 import itertools
 import logging
 import re
+from collections import UserDict
 
 import torch
 import torch.nn.functional as F
 
 import comfy.patcher_extension
 import comfy.utils
-from comfy.patcher_extension import WrappersMP
+from comfy.patcher_extension import CallbacksMP, WrappersMP
+
+try:
+    from .caption_utils import (BASE_LORAS_KEY, _check_team_may_use,
+                                _lora_without_region)
+except ImportError:  # standalone (tests)
+    from caption_utils import (BASE_LORAS_KEY, _check_team_may_use,
+                               _lora_without_region)
 
 BUNDLE_KEY = "krea2_regional"
 CONSUMED_KEY = "krea2_regional_consumed"
@@ -43,6 +51,15 @@ CONSUMED_KEY = "krea2_regional_consumed"
 # Adapters only contribute when their uid is present, so any call where the
 # wrapper didn't populate this (negative prompt, other models) runs clean.
 # ---------------------------------------------------------------------------
+
+
+class _RunState(UserDict):
+    """FLOYO: what one sampling run builds and learns (masks, affinity).
+
+    ComfyUI copies every dict inside transformer_options for each model call.
+    As a plain dict this was empty again on every step, so the adaptive masks
+    were never refined: "refine boxes" and "free" gave the same picture as
+    "off". A UserDict is not a dict to that copy, so all steps share it."""
 
 
 class _Ctx:
@@ -77,6 +94,8 @@ _PREFIXES = (
     "model.",
     "lora_unet_",
     "lora_transformer_",
+    "lycoris_",           # FLOYO
+    "base_model.model.",  # FLOYO: fal's Krea 2 trainer
 )
 
 
@@ -263,8 +282,83 @@ def _patched_linear(base: torch.nn.Module) -> torch.nn.Module:
     return patched
 
 
+def _diffusers_names(diffusion_model) -> dict[str, str]:
+    """FLOYO: many trainers save the diffusers layer names, for example
+    "transformer_blocks.0.attn.to_q" for "blocks.0.attn.wq". This is the table
+    that ComfyUI's own LoRA loader uses: diffusers name -> name in the model."""
+    layers = len(getattr(diffusion_model, "blocks", ()))
+    table = comfy.utils.krea2_to_diffusers({"layers": layers})
+    return {theirs[:-len(".weight")]: ours[:-len(".weight")]
+            for theirs, ours in table.items()}
+
+
+def _weight_shape(g: dict):
+    """The shape of the weight that an adapter was trained for."""
+    if g["type"] == "lokr":
+        (a1, b1), (a2, b2) = g["w1"].shape, g["w2"].shape
+        return a1 * a2, b1 * b2
+    if g["up"].ndim != 2 or g["down"].ndim != 2:
+        return None  # a convolution
+    return g["up"].shape[0], g["down"].shape[1]
+
+
+def _match_layers(model_patcher, lora_sd: dict, label: str):
+    """Find the layer of each adapter in a LoRA file.
+
+    -> ({layer path: adapter} with a token axis, {name in the file: weight key}
+    of layers without one, [names that fit no layer]). FLOYO: this was a part
+    of _inject_lora. A layer has to fit in name and shape: LoRAs for other
+    models use the same diffusers names. No fitting layer at all is an error."""
+    groups = _normalize_lora_sd(lora_sd)
+
+    diffusion_model = model_patcher.get_model_object("diffusion_model")
+    lookup: dict[str, str] = {}
+    shapes: dict[str, tuple] = {}
+    for name, mod in diffusion_model.named_modules():
+        if (hasattr(mod, "weight") and callable(mod)
+                and getattr(mod, "weight", None) is not None
+                and mod.weight.ndim == 2):
+            lookup[name] = lookup[name.replace(".", "_")] = name
+            shapes[name] = tuple(mod.weight.shape)
+    for theirs, ours in _diffusers_names(diffusion_model).items():
+        if ours in shapes:
+            lookup[theirs] = lookup[theirs.replace(".", "_")] = ours
+
+    layers, global_keys, skipped = {}, {}, []
+    for key, g in groups.items():
+        path = lookup.get(key) or lookup.get(key.replace(".", "_"))
+        if path is None or shapes[path] != _weight_shape(g):
+            skipped.append(key)
+        elif path.startswith(("blocks.", "txtfusion.", "txtmlp", "first",
+                              "last")):
+            layers[path] = g
+        else:  # real layer, just not a token-sequence one
+            global_keys[g["orig"]] = "diffusion_model." + path + ".weight"
+    if not layers and not global_keys:
+        raise ValueError(
+            f'LoRA "{label}" has no layer that fits Krea 2, so it would '
+            "change nothing. Pick a LoRA that was trained for Krea 2 and saved "
+            "as a normal LoRA or LoKr.")
+    return layers, global_keys, skipped
+
+
+def _apply_to_whole_picture(model_patcher, lora_sd: dict, strength: float,
+                            label: str):
+    """FLOYO: a clone of the model with the LoRA as normal weight patches. It
+    finds the layers the way Apply Regional does, so a LoRA works in both."""
+    import comfy.lora
+
+    layers, keys, _ = _match_layers(model_patcher, lora_sd, label)
+    keys = {**keys, **{g["orig"]: "diffusion_model." + path + ".weight"
+                       for path, g in layers.items()}}
+    m = model_patcher.clone()
+    m.add_patches(comfy.lora.load_lora(lora_sd, keys, log_missing=False),
+                  float(strength))
+    return m
+
+
 def _inject_lora(model_patcher, lora_sd: dict, uid: str, strength: float,
-                 unmaskable: str = "skip") -> int:
+                 unmaskable: str = "skip", label: str = "") -> int:
     """Attach one LoRA (as adapter `uid`) onto the DiT block Linears.
 
     Keys that hit layers OUTSIDE the token sequence (tmlp/tproj timestep
@@ -275,35 +369,14 @@ def _inject_lora(model_patcher, lora_sd: dict, uid: str, strength: float,
       "apply globally" -> merge them as normal weight patches via ComfyUI's
                           own LoRA loader (affects the WHOLE image)
     """
-    groups = _normalize_lora_sd(lora_sd)
-
-    diffusion_model = model_patcher.get_model_object("diffusion_model")
-    lookup: dict[str, str] = {}
-    full_lookup: dict[str, str] = {}
-    for name, mod in diffusion_model.named_modules():
-        if (hasattr(mod, "weight") and callable(mod)
-                and getattr(mod, "weight", None) is not None
-                and mod.weight.ndim == 2):
-            full_lookup[name] = name
-            full_lookup[name.replace(".", "_")] = name
-            if name.startswith(("blocks.", "txtfusion.", "txtmlp", "first",
-                                "last")):
-                lookup[name] = name
-                lookup[name.replace(".", "_")] = name
-
-    patched, skipped = 0, []
-    global_keys: dict[str, str] = {}
-    for key, g in groups.items():
-        path = lookup.get(key) or lookup.get(key.replace(".", "_"))
-        if path is None:
-            gpath = (full_lookup.get(key)
-                     or full_lookup.get(key.replace(".", "_")))
-            if gpath is not None:
-                # real layer, just not a token-sequence one
-                global_keys[g["orig"]] = "diffusion_model." + gpath + ".weight"
-            else:
-                skipped.append(key)
-            continue
+    layers, global_keys, skipped = _match_layers(model_patcher, lora_sd,
+                                                 label or uid)
+    if not layers and unmaskable != "apply globally":
+        raise ValueError(
+            f'LoRA "{label or uid}" only has layers that change the whole '
+            "picture, and they are left out here (unmaskable_layers = skip, "
+            "or base_loras_exclude_regions).")
+    for path, g in layers.items():
         full = "diffusion_model." + path
         target = _patched_linear(model_patcher.get_model_object(full))
         if g["type"] == "lokr":
@@ -319,7 +392,6 @@ def _inject_lora(model_patcher, lora_sd: dict, uid: str, strength: float,
                 float(strength) * float(alpha) / float(rank),
             )
         model_patcher.add_object_patch(full, target)
-        patched += 1
 
     if global_keys:
         if unmaskable == "apply globally":
@@ -345,7 +417,7 @@ def _inject_lora(model_patcher, lora_sd: dict, uid: str, strength: float,
             "(e.g. %s) — is this a Krea 2 LoRA?", uid, len(skipped),
             skipped[:3]
         )
-    return patched
+    return len(layers)
 
 
 # ---------------------------------------------------------------------------
@@ -784,6 +856,11 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
     for c in cond_or_uncond:
         batch_rows.extend([c == 0] * per)
     batch_rows = (batch_rows + [True] * bs)[:bs]
+    if not any(batch_rows):
+        # FLOYO: a call for the negative prompt alone. It runs clean, and must
+        # not reset what the calls for the positive prompt have learned.
+        return executor(x, timesteps, context, *rest,
+                        transformer_options=transformer_options, **kwargs)
 
     segments = bundle["segments"]
     txtlen = bundle["txt_total"]
@@ -795,12 +872,12 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
     # sporadic OOM on tight-VRAM setups.
     ck = (h_, w_, bs, tuple(batch_rows), str(device), txtlen, reflen,
           str(ref_method))
-    rt = bundle.get("_rt")
-    if rt is None or rt.get("key") != ck:
-        rt = {"key": ck, "token_masks": None,
-              "masks_built": False, "call": 0, "blk": 0,
-              "aff": None, "refined": None, "last_t": None}
-        bundle["_rt"] = rt
+    rt = bundle.setdefault("_rt", _RunState())
+    if rt.get("key") != ck:
+        rt.clear()
+        rt.update({"key": ck, "token_masks": None,
+                   "masks_built": False, "call": 0, "blk": 0,
+                   "aff": None, "refined": None, "last_t": None})
         if reflen:
             logging.info(
                 "[Krea2Regional] native refs active: %d ref token(s); "
@@ -1002,6 +1079,24 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
             transformer_options["optimized_attention_override"] = prev_override
 
 
+def _check_conditioning(executor, *args, **kwargs):
+    """FLOYO: runs before sampling. The regions work only with the CONDITIONING
+    of Apply Regional. With another one in the sampler (the base_conditioning
+    of the Builder, for example) the run went on without them and their LoRAs."""
+    guider = executor.class_obj
+    bundle = guider.model_options.get("transformer_options", {}).get(BUNDLE_KEY)
+    lengths = {c["cross_attn"].shape[1]
+               for name, conds in getattr(guider, "conds", {}).items()
+               if name != "negative"
+               for c in conds if c.get("cross_attn") is not None}
+    if bundle and lengths and bundle["txt_total"] not in lengths:
+        raise ValueError(
+            "The regions and their LoRAs would not be used: connect the "
+            "CONDITIONING output of Krea2 Apply Regional to the positive "
+            "input of the sampler, next to its MODEL output.")
+    return executor(*args, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Nodes
 # ---------------------------------------------------------------------------
@@ -1094,6 +1189,8 @@ def _make_region_lock(bundle, strength, start_percent, end_percent):
             return denoised
         return denoised + float(strength) * mask * (snap - denoised)
 
+    # FLOYO: for the end of a sampling run, also of one that was stopped
+    hook.forget = lambda: state.update(dict.fromkeys(state))
     return hook
 
 
@@ -1120,9 +1217,15 @@ class Krea2LoRA:
     def build(self, lora_name, strength, prev_loras=None):
         import folder_paths
 
+        if not strength:  # FLOYO: 0 is off, as in ComfyUI's LoRA loader
+            return (list(prev_loras or []),)
+        _check_team_may_use(lora_name)  # FLOYO
         path = folder_paths.get_full_path_or_raise("loras", lora_name)
         sd = comfy.utils.load_torch_file(path, safe_load=True)
-        entry = {"sd": sd, "strength": strength, "label": lora_name}
+        # FLOYO: with its path, so that _dedup_loras in the Builder sees that
+        # the same LoRA is picked in both places and does not use it twice.
+        entry = {"sd": sd, "strength": strength, "label": lora_name,
+                 "path": path}
         return (list(prev_loras or []) + [entry],)
 
 
@@ -1153,6 +1256,17 @@ class Krea2RegionalPrompt:
             "loras": list(loras or []),
         }
         return (list(prev_regions or []) + [region],)
+
+
+def _cast_mixed_weights(patcher):
+    """FLOYO: ComfyUI's second copy of the model keeps every layer in the
+    number format of the file. krea2_turbo_bf16 has some float32 layers, so the
+    run stopped with "mat1 and mat2 must have the same dtype". Let ComfyUI cast
+    the weights. Quantized files (fp8, int8) already do that on their own."""
+    config = getattr(getattr(patcher, "model", None), "model_config", None)
+    if config is not None and getattr(config, "quant_config", None) is None:
+        patcher.force_cast_weights = True
+    return patcher
 
 
 def _clone_for_regional(model, dynamic_vram_mode="regional safe"):
@@ -1197,7 +1311,7 @@ def _clone_for_regional(model, dynamic_vram_mode="regional safe"):
                 "[Krea2Regional] DynamicVRAM detected: using the non-dynamic "
                 "Regional delegate to avoid AIMDO hostbuf_grow accumulation."
             )
-            return out
+            return _cast_mixed_weights(out)
         except Exception as exc:
             logging.warning(
                 "[Krea2Regional] get_non_dynamic_delegate() failed (%s); "
@@ -1212,7 +1326,7 @@ def _clone_for_regional(model, dynamic_vram_mode="regional safe"):
             "[Krea2Regional] DynamicVRAM detected: cloned Regional model with "
             "disable_dynamic=True to avoid AIMDO host-buffer accumulation."
         )
-        return out
+        return _cast_mixed_weights(out)
     except TypeError:
         logging.warning(
             "[Krea2Regional] This ComfyUI build cannot disable DynamicVRAM "
@@ -1305,6 +1419,7 @@ class Krea2ApplyRegional:
                                 "globally' keeps their full effect but it "
                                 "touches the whole image."}),
             },
+            "hidden": {"prompt": "PROMPT", "node_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("MODEL", "CONDITIONING")
@@ -1317,11 +1432,41 @@ class Krea2ApplyRegional:
               region_lock_strength=0.35, region_lock_start=0.25,
               region_lock_end=0.70, restrict_end_percent=1.0,
               unmaskable_layers="apply globally", base_loras=None,
-              dynamic_vram_mode="regional safe"):
+              dynamic_vram_mode="regional safe", prompt=None, node_id=None):
         if len(conditioning) != 1:
             logging.warning("[Krea2Regional] base conditioning has %d entries; "
                             "using the first.", len(conditioning))
         base_cond, base_extra = conditioning[0][0], dict(conditioning[0][1])
+
+        # FLOYO: four ways to lose LoRAs without an error
+        used = [v[1] for n in (prompt or {}).values()
+                for v in n.get("inputs", {}).values()
+                if isinstance(v, list) and len(v) == 2 and v[0] == node_id]
+        if 1 in used and 0 not in used:
+            raise ValueError(
+                "The regions and their LoRAs would not be used: connect the "
+                "MODEL output of Krea2 Apply Regional to the sampler, next to "
+                "its CONDITIONING output.")
+        connected = [e["label"] for e in base_loras or []]
+        lost = dict.fromkeys(
+            n for part in [base_extra] + list(regions)
+            for n in part.get(BASE_LORAS_KEY, []) if n not in connected)
+        if lost:
+            raise _lora_without_region(lost, (
+                "it is for the whole picture. Connect the base_loras output of "
+                "its node to Krea2 Apply Regional, or to extra_base_loras of "
+                "the next Builder."))
+        if BUNDLE_KEY in model.model_options.get("transformer_options", {}):
+            raise ValueError(
+                "This model already went through a Krea2 Apply Regional node, "
+                "and only the last one would count. Use one node: chain the "
+                "regions with prev_regions.")
+        for number, region in enumerate(regions, 1):
+            if (region["loras"]
+                    and not _latent_mask(region["mask"], 1, 1, "cpu").any()):
+                raise _lora_without_region(
+                    [e["label"] for e in region["loras"]],
+                    f"the mask of region {number} is empty.")
 
         m = _clone_for_regional(model, dynamic_vram_mode)
 
@@ -1337,7 +1482,12 @@ class Krea2ApplyRegional:
         lora_specs = []
         for entry in (base_loras or []):
             uid = f"k2r{next(_UID)}"
-            n = _inject_lora(m, entry["sd"], uid, entry["strength"])
+            # FLOYO: a base LoRA is for the whole picture, so nothing speaks
+            # against the layers that cannot be masked. They were left out.
+            n = _inject_lora(m, entry["sd"], uid, entry["strength"],
+                             unmaskable=("skip" if base_loras_exclude_regions
+                                         else "apply globally"),
+                             label=entry["label"])
             logging.info("[Krea2Regional] base lora '%s': %d layers",
                          entry["label"], n)
             lora_specs.append({"uid": uid, "weight": 1.0, "seg": None,
@@ -1346,7 +1496,8 @@ class Krea2ApplyRegional:
             for entry in region["loras"]:
                 uid = f"k2r{next(_UID)}"
                 n = _inject_lora(m, entry["sd"], uid, entry["strength"],
-                                 unmaskable=unmaskable_layers)
+                                 unmaskable=unmaskable_layers,
+                                 label=entry["label"])
                 logging.info("[Krea2Regional] region %d lora '%s': %d layers",
                              ridx, entry["label"], n)
                 lora_specs.append({"uid": uid, "weight": 1.0, "seg": ridx + 1,
@@ -1380,15 +1531,32 @@ class Krea2ApplyRegional:
                 "threshold": adaptive_threshold,
             },
             "loras": lora_specs,
+            "_rt": _RunState(),
         }
+        lock = None
         if region_lock_strength > 0:
-            m.set_model_sampler_post_cfg_function(
-                _make_region_lock(bundle, region_lock_strength,
-                                  region_lock_start, region_lock_end))
+            lock = _make_region_lock(bundle, region_lock_strength,
+                                     region_lock_start, region_lock_end)
+            m.set_model_sampler_post_cfg_function(lock)
+
+        def end_of_run(patcher):
+            """FLOYO: nothing of a run, finished or stopped, may stay on the
+            GPU or reach the next run."""
+            bundle["_rt"].clear()
+            _ADD_CACHE.clear()
+            if lock is not None:
+                lock.forget()
+            for layer in patcher.object_patches.values():
+                if isinstance(layer, _RegionalLoRAMixin):
+                    layer.__dict__.pop("_k2b_cast", None)
+
+        m.add_callback_with_key(CallbacksMP.ON_CLEANUP, BUNDLE_KEY, end_of_run)
         to = m.model_options.setdefault("transformer_options", {})
         to[BUNDLE_KEY] = bundle
         m.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, BUNDLE_KEY,
                                _diffusion_wrapper)
+        m.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, BUNDLE_KEY,
+                               _check_conditioning)
 
         return (m, [[combined, base_extra]])
 
