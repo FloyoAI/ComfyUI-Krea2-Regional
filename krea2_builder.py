@@ -24,14 +24,16 @@ import re
 import torch
 
 try:
-    from .caption_utils import (_encode, _extract_lora_tags, normalize_builder_state,
+    from .caption_utils import (_LORA_TAG_RE, _clamp01, _encode, _extract_lora_tags,
+                                  normalize_builder_state,
                                   _load_lora_entry, _loads_caption,
-                                  _lora_without_region,
+                                  _lora_without_region, _note_base_loras,
                                   _poly_mask, _rect_mask)
 except ImportError:  # standalone (tests)
-    from caption_utils import (_encode, _extract_lora_tags, normalize_builder_state,
+    from caption_utils import (_LORA_TAG_RE, _clamp01, _encode, _extract_lora_tags,
+                                 normalize_builder_state,
                                  _load_lora_entry, _loads_caption,
-                                 _lora_without_region,
+                                 _lora_without_region, _note_base_loras,
                                  _poly_mask, _rect_mask)
 
 
@@ -56,8 +58,8 @@ def _caption_to_state(cap):
                     ymin, xmin, ymax, xmax = vals
             except (TypeError, ValueError):
                 ymin = xmin = ymax = xmax = 0.0
-            x0, x1 = sorted((max(0.0, xmin), min(1.0, xmax)))
-            y0, y1 = sorted((max(0.0, ymin), min(1.0, ymax)))
+            x0, x1 = sorted((_clamp01(xmin), _clamp01(xmax)))
+            y0, y1 = sorted((_clamp01(ymin), _clamp01(ymax)))
             if (x1 - x0) > 0 and (y1 - y0) > 0 and (desc or text):
                 regions.append({"shape": "rect", "x": x0, "y": y0,
                                 "w": x1 - x0, "h": y1 - y0, "desc": desc,
@@ -65,8 +67,9 @@ def _caption_to_state(cap):
                 continue
         if tags:
             raise _lora_without_region([n for n, _ in tags], (
-                "its part of the caption has no box or no description. Add "
-                "them, or pick the LoRA in the Builder."))
+                "its part of the caption has no description, or no box inside "
+                "the picture (0 to 1000). Add them, or pick the LoRA in the "
+                "Builder."))
         if desc or text:
             base_extra.append(_region_prompt_text(rtype, text, desc))
 
@@ -305,16 +308,20 @@ class Krea2RegionalBuilder:
         try:
             state = json.loads(regions_data) if regions_data.strip() else {}
         except json.JSONDecodeError:
-            logging.warning("[Krea2Regional] regions_data is corrupt; "
-                            "starting empty.")
-            state = {}
+            # FLOYO: the run went on without any region or LoRA
+            raise ValueError("The regions of this Regional Builder cannot be "
+                             "read. Draw them again.") from None
         state = normalize_builder_state(state)
 
         fields, base_extra, imported = {}, [], False
         if import_json and import_json.strip():
-            cap = _loads_caption(import_json)
-            if cap is not None and (import_mode == "always"
-                                    or not state["regions"]):
+            if import_mode == "always" or not state["regions"]:
+                cap = _loads_caption(import_json)
+                if cap is None:
+                    # FLOYO: the text was left out without a word
+                    raise ValueError(
+                        "import_json needs a caption in JSON, with the regions "
+                        "in it. The text that is connected is not one.")
                 keep_brightness = state.get("bg_brightness")
                 # FLOYO: base LoRAs that are picked in the editor stay when a
                 # caption fills in the empty regions. They were thrown away.
@@ -354,7 +361,7 @@ class Krea2RegionalBuilder:
         # FLOYO: <lora:...> tags typed into these two boxes are base LoRAs, as
         # they are in a caption. They went to the text encoder as plain text.
         typed_loras = []
-        if "<lora:" in (base_prompt + background).lower():
+        if any(map(_LORA_TAG_RE.search, (base_prompt, background))):
             base_prompt, tags = _extract_lora_tags(base_prompt)
             background, more = _extract_lora_tags(background)
             typed_loras = [{"name": n, "strength": s} for n, s in tags + more]
@@ -379,7 +386,7 @@ class Krea2RegionalBuilder:
             if not prompt or mask is None:
                 # FLOYO: a region that is left out takes its LoRAs with it
                 names = [n for n in map(_lora_name, r.get("loras") or []) if n]
-                names += [n for n, strength in tags if strength]
+                names += [n for n, _ in tags]
                 if names:
                     raise _lora_without_region(names, (
                         f"region {number} has no prompt. Type what is in "
@@ -460,7 +467,8 @@ class Krea2RegionalBuilder:
         mask_batch = (torch.stack(masks) if masks
                       else torch.zeros(1, height, width))
         return {"ui": ui,
-                "result": (all_regions, base_cond, base_loras, mask_batch,
+                "result": (all_regions, _note_base_loras(base_cond, base_loras),
+                           base_loras, mask_batch,
                            base_text, "\n".join(region_texts),
                            width, height)}
 

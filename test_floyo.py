@@ -223,7 +223,14 @@ raises(lambda: cap._resolve_lora_name("hero"),
        "a/hero.safetensors, b/hero.safetensors")
 raises(lambda: cap._resolve_lora_name("detail"), "more than one file")
 raises(lambda: cap._resolve_lora_name("EVA"), "Eva.safetensors, eva.safetensors")
-print("4) missing and ambiguous LoRA names are errors: ok")
+for tag, got in {"<lora:hero>": [("hero", 1.0)], "<lora:hero: 0.8>": [("hero", 0.8)],
+                 "< LoRA : a/hero.safetensors:-1>": [("a/hero.safetensors", -1.0)],
+                 "<lora:hero:0>": []}.items():
+    assert cap._extract_lora_tags(f"a knight, {tag}") == ("a knight", got), tag
+for tag in ("<lora:hero:0.8:0.8>", "<lora:hero:0,8>", "<lora:hero:0..8>", "<lora:hero:>",
+            "<lora::0.8>", "<lora:hero:nan>"):
+    raises(lambda: cap._extract_lora_tags(f"a knight, {tag}, armor"), tag, "<lora:mychar:0.8>")
+print("4) missing and ambiguous LoRA names, and tags with a typo, are errors: ok")
 
 # ---- a LoRA that is blocked for the team, named in a text only
 names[:] = ["style0.safetensors", "time.safetensors"]
@@ -280,7 +287,16 @@ def caption(*elements):
 
 placed = {"type": "obj", "desc": "a knight", "bbox": [0, 0, 1000, 500]}
 unplaced = {"type": "obj", "desc": "a wizard <lora:style0>"}
-raises(lambda: builder([], import_json=caption(placed, unplaced)), "has no box")
+outside = {**unplaced, "bbox": [100, 1100, 800, 1400]}   # pixels of a wide picture
+for bad in (unplaced, outside):
+    raises(lambda: builder([], import_json=caption(placed, bad)), '"style0"', "no box inside")
+# a caption that cannot be used, and a node whose regions cannot be read
+cut_off = caption({**placed, "desc": "a knight <lora:style0>"})[:-9]
+raises(lambda: builder([], import_json=cut_off), "not complete JSON")
+raises(lambda: builder([], import_json="Here it is:\n```json\n" + cut_off), "not complete JSON")
+raises(lambda: builder([], import_json="a knight <lora:style0>"), "needs a caption in JSON")
+assert len(builder([good], import_json=cut_off)) == 1, "not read when there are regions"
+raises(lambda: builder([], regions_data='{"regions": ['), "Draw them again")
 
 
 def ideogram(cap_json, lora_map=""):
@@ -293,7 +309,13 @@ assert ideogram(caption(placed), "KNIGHT => style0 @ 0.5")[0]["loras"][0]["stren
 raises(lambda: ideogram(caption(placed), "wizard => style0"), 'rule "wizard" fits no region')
 raises(lambda: ideogram(caption(placed), "2 => style0"), 'rule "2" fits no region')
 raises(lambda: ideogram("just a text", "* => style0"), 'rule "*" fits no region')
-raises(lambda: ideogram(caption(placed, unplaced)), "has no box")
+for bad in (unplaced, outside):
+    raises(lambda: ideogram(caption(placed, bad)), '"style0"', "no box inside")
+raises(lambda: ideogram(cut_off), "not complete JSON")
+assert ideogram("{red|blue} hair") == [], "a plain text with braces is still a prompt"
+assert len(ideogram(caption(placed), "knight => style0\n1 => style0.safetensors")[0]["loras"]) == 1
+assert len(ideogram(caption(placed), "knight => time\n1 => style0")[0]["loras"]) == 2
+assert ideogram(caption(placed), "wizard => style0 @ 0")[0]["loras"] == []
 for typo in ("wizard -> style0", "=> style0", "wizard =>", "# note\nwizard => @ 0.5"):
     raises(lambda: ideogram(caption(placed), typo), "lora_map, line", "wizard => mychar")
 
@@ -348,6 +370,11 @@ detail("style5.safetensors")   # diffusers names
 assert used == [len(LAYERS)] * 2, used
 raises(lambda: detail("flux.safetensors"), 'LoRA "flux.safetensors"')
 raises(lambda: detail("qwen.safetensors"), 'LoRA "qwen.safetensors"')
+regions = kr.Krea2RegionalPrompt().build(region_cond, left)[0]
+patched = kr.Krea2ApplyRegional().apply(patcher(base), cond, regions, False)[0]
+raises(lambda: kd.Krea2RegionalDetailer().detail(
+    torch.zeros(1, 64, 64, 3), patched, Vae, regions, 0, 1, 1.0, "euler", "simple", 0.2),
+    "Connect the base MODEL")
 kd.nodes.common_ksampler = ksampler
 print("7) Regional Detailer uses the LoRA or stops: ok")
 
@@ -493,6 +520,20 @@ raises(lambda: apply(nothing, lora("time.safetensors"), base_loras_exclude_regio
 both = krea2_builder._dedup_loras(
     krea2_builder._entries([{"name": "style0", "strength": 0.4}]) + lora("style0.safetensors"))
 assert [e["strength"] for e in both] == [0.4], "the same LoRA from two places counts once"
+
+# the base_loras output is not connected to Apply Regional
+for node in (lambda **kw: builder([good], **kw) and builder.all["result"],
+             lambda base_prompt="": ideogram_bridge.Krea2RegionsFromIdeogram().build(
+                 Clip(), caption(placed), 64, 64, 0, 0, "normalized", "yx",
+                 "base => time" if base_prompt else "", True, True, False, "", "", "")):
+    regions, conditioning, base_loras = node(base_prompt="a duel <lora:time>")[:3]
+    join = lambda loras: kr.Krea2ApplyRegional().apply(
+        patcher(base), conditioning, regions, False, base_loras=loras)
+    raises(lambda: join(None), '"time.safetensors"', "Connect the base_loras output")
+    raises(lambda: join(lora("style0.safetensors")), '"time.safetensors"')
+    assert kr.BASE_LORAS_KEY not in join(base_loras)[1][0][1]
+    regions, conditioning, base_loras = node()[:3]
+    join(None)
 print("12) base LoRAs: ok")
 
 # ---- strength 0 is off, also for a LoRA that does not fit
@@ -500,10 +541,15 @@ assert torch.equal(sample_run(*apply(region(left, lora("qwen.safetensors", 0.0))
                                      lora("time.safetensors", 0.0))),
                    sample_run(*apply(nothing)))
 
+assert lora("gone.safetensors", 0.0) == [], "it is not even read"
+
 # ---- two more ways to lose a LoRA without a word
-empty = region(torch.zeros_like(left), lora("first.safetensors"))
-raises(lambda: apply(empty), '"first.safetensors"', "the mask of region 1 is empty")
-apply(empty, adaptive_masks="free (ignore boxes)")
+void = torch.zeros_like(left)
+for mask in (void, void[0], torch.cat([void, left])):   # of a batch, the first one counts
+    raises(lambda: apply(region(mask, lora("first.safetensors"))),
+           '"first.safetensors"', "the mask of region 1 is empty")
+apply(region(void))
+apply(region(torch.cat([left, void]), lora("first.safetensors")))
 raises(lambda: kr.Krea2ApplyRegional().apply(apply(one)[0], cond, one, False),
        "chain the regions with prev_regions")
 print("13) strength 0, an empty mask and a chained Apply Regional: ok")

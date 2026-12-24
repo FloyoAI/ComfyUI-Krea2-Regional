@@ -80,10 +80,18 @@ function loraNames(inputs, prompt) {
     const list = (v) => (Array.isArray(v) ? v : []);
     const rows = (v) => names.push(...list(v)
         .filter((l) => l?.strength !== 0).map((l) => l?.name || l?.label));
+    const scan = (text) => {
+        for (const m of text.matchAll(/<\s*lora\s*:([^:>]+)(?::([^>]*))?/gi))
+            if (Number(m[2] ?? 1) !== 0) names.push(m[1]);
+    };
     const tags = (text) => {
-        for (const m of String(text ?? "").matchAll(
-                /<lora:([^:>]+?)(?::[-\d.]+)?>/gi))
-            names.push(m[1]);
+        // in a caption, read the texts as the run will: without JSON's escapes
+        try {
+            JSON.parse(text, (_, v) => {
+                if (typeof v === "string") scan(v);
+                return v;
+            });
+        } catch (e) { scan(String(text ?? "")); }
     };
     // the text of an input, or the texts of the node that is wired into it
     const texts = (v) => (Array.isArray(v)

@@ -49,7 +49,8 @@ ComfyUI's weight patching, lowvram casting, and normal `LoraLoader` stacking
 all keep working. `mask_r` is 1 on the region's image tokens (soft values
 allowed, for feathering) and on its prompt tokens (so trigger words route
 through the LoRA), 0 elsewhere. Adapters are gated by a per-call context, so
-the CFG-unconditional pass automatically runs the clean base model.
+the CFG-unconditional pass automatically runs the clean base model (apart from
+the layers that cannot be masked: those are merged into the weights).
 
 LoRAs are matched to K2 layers by normalizing PEFT/diffusers (`lora_A/B`) and
 kohya (`lora_down/up` + `alpha`) key styles against `blocks.*`, `txtfusion.*`,

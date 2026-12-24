@@ -37,9 +37,11 @@ import comfy.utils
 from comfy.patcher_extension import CallbacksMP, WrappersMP
 
 try:
-    from .caption_utils import _check_team_may_use, _lora_without_region
+    from .caption_utils import (BASE_LORAS_KEY, _check_team_may_use,
+                                _lora_without_region)
 except ImportError:  # standalone (tests)
-    from caption_utils import _check_team_may_use, _lora_without_region
+    from caption_utils import (BASE_LORAS_KEY, _check_team_may_use,
+                               _lora_without_region)
 
 BUNDLE_KEY = "krea2_regional"
 CONSUMED_KEY = "krea2_regional_consumed"
@@ -1215,6 +1217,8 @@ class Krea2LoRA:
     def build(self, lora_name, strength, prev_loras=None):
         import folder_paths
 
+        if not strength:  # FLOYO: 0 is off, as in ComfyUI's LoRA loader
+            return (list(prev_loras or []),)
         _check_team_may_use(lora_name)  # FLOYO
         path = folder_paths.get_full_path_or_raise("loras", lora_name)
         sd = comfy.utils.load_torch_file(path, safe_load=True)
@@ -1433,19 +1437,25 @@ class Krea2ApplyRegional:
                             "using the first.", len(conditioning))
         base_cond, base_extra = conditioning[0][0], dict(conditioning[0][1])
 
-        # FLOYO: two ways to lose LoRAs without an error
+        # FLOYO: three ways to lose LoRAs without an error
+        connected = [e["label"] for e in base_loras or []]
+        lost = [n for n in base_extra.pop(BASE_LORAS_KEY, [])
+                if n not in connected]
+        if lost:
+            raise _lora_without_region(lost, (
+                "it is for the whole picture. Connect the base_loras output of "
+                "the node with the regions to Krea2 Apply Regional."))
         if BUNDLE_KEY in model.model_options.get("transformer_options", {}):
             raise ValueError(
                 "This model already went through a Krea2 Apply Regional node, "
                 "and only the last one would count. Use one node: chain the "
                 "regions with prev_regions.")
-        for ridx, region in enumerate(regions):
-            if (adaptive_masks != "free (ignore boxes)"
-                    and any(e["strength"] for e in region["loras"])
-                    and not bool((region["mask"] > 0).any())):
+        for number, region in enumerate(regions, 1):
+            if (region["loras"]
+                    and not _latent_mask(region["mask"], 1, 1, "cpu").any()):
                 raise _lora_without_region(
                     [e["label"] for e in region["loras"]],
-                    f"the mask of region {ridx + 1} is empty.")
+                    f"the mask of region {number} is empty.")
 
         m = _clone_for_regional(model, dynamic_vram_mode)
 
@@ -1460,8 +1470,6 @@ class Krea2ApplyRegional:
         # ---- attach LoRAs ----
         lora_specs = []
         for entry in (base_loras or []):
-            if not entry["strength"]:
-                continue  # FLOYO: 0 is off, as in ComfyUI's LoRA loader
             uid = f"k2r{next(_UID)}"
             # FLOYO: a base LoRA is for the whole picture, so nothing speaks
             # against the layers that cannot be masked. They were left out.
@@ -1475,8 +1483,6 @@ class Krea2ApplyRegional:
                                "mask_idx": None})
         for ridx, region in enumerate(regions):
             for entry in region["loras"]:
-                if not entry["strength"]:
-                    continue
                 uid = f"k2r{next(_UID)}"
                 n = _inject_lora(m, entry["sd"], uid, entry["strength"],
                                  unmaskable=unmaskable_layers,

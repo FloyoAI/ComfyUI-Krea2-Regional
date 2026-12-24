@@ -36,7 +36,13 @@ def _loads_caption(text: str):
                 data = json.loads(s[a:b + 1])
                 return data if isinstance(data, dict) else None
             except json.JSONDecodeError:
-                return None
+                pass
+        if re.search(r'\{\s*"', s):
+            # FLOYO: the run went on without the caption's regions and LoRAs
+            raise ValueError(
+                "The caption is not complete JSON, so its regions and LoRAs "
+                "would be missing. Make it again, with a higher token limit "
+                "if a language model writes it.")
     return None
 
 
@@ -167,7 +173,7 @@ def _poly_mask(points, width, height, grow_px, feather_px):
 #        1 => watercolor @ 1.0
 #        * => detail_boost @ 0.5
 
-_LORA_TAG_RE = re.compile(r"<lora:([^:>]+?)(?::([-\d.]+))?>", re.IGNORECASE)
+_LORA_TAG_RE = re.compile(r"<\s*lora\s*:([^>]*)>?", re.IGNORECASE)
 # LoRA state-dict cache: bounded LRU keyed by resolved file IDENTITY
 # (path, mtime_ns, size), so replacing a file on disk invalidates its
 # entry and aliases/alternate paths of the same file share one slot.
@@ -218,8 +224,16 @@ def clear_lora_cache():
 
 def _extract_lora_tags(text: str):
     """Return (clean_text, [(name, strength), ...])."""
-    found = [(m.group(1).strip(), float(m.group(2)) if m.group(2) else 1.0)
-             for m in _LORA_TAG_RE.finditer(text or "")]
+    found = []
+    for tag in _LORA_TAG_RE.finditer(text or ""):
+        name, colon, value = tag.group(1).partition(":")
+        strength = _finite(value) if colon else 1.0
+        if not name.strip() or strength is None:
+            # FLOYO: a tag with a typo went into the prompt as text
+            raise ValueError(f'The LoRA tag "{tag.group(0)[:80]}" cannot be '
+                             "read. Write it like this: <lora:mychar:0.8>")
+        if strength:  # FLOYO: 0 is off
+            found.append((name.strip(), strength))
     clean = _LORA_TAG_RE.sub("", text or "")
     clean = re.sub(r"\s{2,}", " ", clean).strip(" ,")
     return clean, found
@@ -244,7 +258,8 @@ def _parse_lora_map(text: str):
                 strength = float(s.strip())
             except ValueError:
                 name = rhs
-        rules.append((matcher.strip(), name.strip(), strength))
+        if strength:  # FLOYO: 0 is off
+            rules.append((matcher.strip(), name.strip(), strength))
     return rules
 
 
@@ -440,6 +455,17 @@ def _lora_without_region(names, why: str):
     return ValueError(f"LoRA {shown} would change nothing: {why}")
 
 
+BASE_LORAS_KEY = "krea2_base_loras"
+
+
+def _note_base_loras(cond, base_loras):
+    """FLOYO: put the names of the base LoRAs into the base conditioning. Apply
+    Regional compares them with its base_loras input: when that output was not
+    connected, the run went on without them."""
+    cond[0][1][BASE_LORAS_KEY] = [e["label"] for e in base_loras]
+    return cond
+
+
 def _loras_for_region(idx0, desc, inline_tags, rules, used):
     """Merge inline tags + matching lora_map rules for one region. The rules
     that match are added to `used`."""
@@ -453,7 +479,7 @@ def _loras_for_region(idx0, desc, inline_tags, rules, used):
             used.add(rule)
     out, seen = [], set()
     for name, strength in picked:
-        key = (name.lower(), strength)
+        key = (_resolve_lora_name(name), strength)
         if key in seen:
             continue
         seen.add(key)
@@ -473,7 +499,7 @@ def _encode(clip, text: str):
     tag = _LORA_TAG_RE.search(text)
     if tag:
         raise ValueError(
-            f'"{tag.group(0)}" is in a text box that takes no LoRA tags. Put '
+            f'"{tag.group(0)[:80]}" is in a text box that takes no LoRA tags. Put '
             "it into a region prompt, the high-level description or the "
             "background, or pick the LoRA from a list.")
     tokens = clip.tokenize(text)

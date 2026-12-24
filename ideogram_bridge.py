@@ -19,12 +19,14 @@ try:
     from .caption_utils import (
         _base_prompt, _bbox_to_frac, _element_prompt, _encode,
         _extract_lora_tags, _load_lora_entry, _loads_caption,
-        _lora_without_region, _loras_for_region, _parse_lora_map, _rect_mask)
+        _lora_without_region, _loras_for_region, _note_base_loras,
+        _parse_lora_map, _rect_mask)
 except ImportError:  # standalone (tests)
     from caption_utils import (
         _base_prompt, _bbox_to_frac, _element_prompt, _encode,
         _extract_lora_tags, _load_lora_entry, _loads_caption,
-        _lora_without_region, _loras_for_region, _parse_lora_map, _rect_mask)
+        _lora_without_region, _loras_for_region, _note_base_loras,
+        _parse_lora_map, _rect_mask)
 
 
 class Krea2RegionsFromIdeogram:
@@ -132,7 +134,8 @@ class Krea2RegionsFromIdeogram:
                 entry = _load_lora_entry(name, s)
                 if entry:
                     base_loras.append(entry)
-            return (list(prev_regions or []), _encode(clip, base_text),
+            return (list(prev_regions or []),
+                    _note_base_loras(_encode(clip, base_text), base_loras),
                     base_loras, torch.zeros(1, height, width), base_text, "")
 
         cd = cap.get("compositional_deconstruction") or {}
@@ -160,8 +163,8 @@ class Krea2RegionsFromIdeogram:
                                  width, height)
             if tags and (not prompt or frac is None):
                 raise _lora_without_region([n for n, _ in tags], (
-                    "its part of the caption has no box or no description. "
-                    "Add them, or use a lora_map rule."))
+                    "its part of the caption has no description, or no box "
+                    "inside the picture. Add them, or use a lora_map rule."))
             if not prompt:
                 continue
             if frac is None:
@@ -195,7 +198,8 @@ class Krea2RegionsFromIdeogram:
         all_regions = list(prev_regions or []) + regions
         mask_batch = (torch.stack(masks) if masks
                       else torch.zeros(1, height, width))
-        return (all_regions, base_cond, base_loras, mask_batch, base_text,
+        return (all_regions, _note_base_loras(base_cond, base_loras),
+                base_loras, mask_batch, base_text,
                 "\n".join(region_texts))
 
 
