@@ -27,13 +27,14 @@ import copy
 import itertools
 import logging
 import re
+from collections import UserDict
 
 import torch
 import torch.nn.functional as F
 
 import comfy.patcher_extension
 import comfy.utils
-from comfy.patcher_extension import WrappersMP
+from comfy.patcher_extension import CallbacksMP, WrappersMP
 
 try:
     from .caption_utils import _load_lora_file, _lora_does_not_fit
@@ -48,6 +49,15 @@ CONSUMED_KEY = "krea2_regional_consumed"
 # Adapters only contribute when their uid is present, so any call where the
 # wrapper didn't populate this (negative prompt, other models) runs clean.
 # ---------------------------------------------------------------------------
+
+
+class _RunState(UserDict):
+    """FLOYO: what one sampling run builds and learns (masks, affinity).
+
+    ComfyUI copies every dict inside transformer_options for each model call.
+    As a plain dict this was empty again on every step, so the adaptive masks
+    were never refined: "refine boxes" and "free" gave the same picture as
+    "off". A UserDict is not a dict to that copy, so all steps share it."""
 
 
 class _Ctx:
@@ -818,12 +828,12 @@ def _diffusion_wrapper(executor, x, timesteps, context, *args, **kwargs):
     # sporadic OOM on tight-VRAM setups.
     ck = (h_, w_, bs, tuple(batch_rows), str(device), txtlen, reflen,
           str(ref_method))
-    rt = bundle.get("_rt")
-    if rt is None or rt.get("key") != ck:
-        rt = {"key": ck, "token_masks": None,
-              "masks_built": False, "call": 0, "blk": 0,
-              "aff": None, "refined": None, "last_t": None}
-        bundle["_rt"] = rt
+    rt = bundle.setdefault("_rt", _RunState())
+    if rt.get("key") != ck:
+        rt.clear()
+        rt.update({"key": ck, "token_masks": None,
+                   "masks_built": False, "call": 0, "blk": 0,
+                   "aff": None, "refined": None, "last_t": None})
         if reflen:
             logging.info(
                 "[Krea2Regional] native refs active: %d ref token(s); "
@@ -1178,6 +1188,17 @@ class Krea2RegionalPrompt:
         return (list(prev_regions or []) + [region],)
 
 
+def _cast_mixed_weights(patcher):
+    """FLOYO: ComfyUI's second copy of the model keeps every layer in the
+    number format of the file. krea2_turbo_bf16 has some float32 layers, so the
+    run stopped with "mat1 and mat2 must have the same dtype". Let ComfyUI cast
+    the weights. Quantized files (fp8, int8) already do that on their own."""
+    config = getattr(getattr(patcher, "model", None), "model_config", None)
+    if config is not None and getattr(config, "quant_config", None) is None:
+        patcher.force_cast_weights = True
+    return patcher
+
+
 def _clone_for_regional(model, dynamic_vram_mode="regional safe"):
     """Clone the input patcher, avoiding AIMDO DynamicVRAM for Regional.
 
@@ -1220,7 +1241,7 @@ def _clone_for_regional(model, dynamic_vram_mode="regional safe"):
                 "[Krea2Regional] DynamicVRAM detected: using the non-dynamic "
                 "Regional delegate to avoid AIMDO hostbuf_grow accumulation."
             )
-            return out
+            return _cast_mixed_weights(out)
         except Exception as exc:
             logging.warning(
                 "[Krea2Regional] get_non_dynamic_delegate() failed (%s); "
@@ -1235,7 +1256,7 @@ def _clone_for_regional(model, dynamic_vram_mode="regional safe"):
             "[Krea2Regional] DynamicVRAM detected: cloned Regional model with "
             "disable_dynamic=True to avoid AIMDO host-buffer accumulation."
         )
-        return out
+        return _cast_mixed_weights(out)
     except TypeError:
         logging.warning(
             "[Krea2Regional] This ComfyUI build cannot disable DynamicVRAM "
@@ -1405,7 +1426,12 @@ class Krea2ApplyRegional:
                 "threshold": adaptive_threshold,
             },
             "loras": lora_specs,
+            "_rt": _RunState(),
         }
+        # FLOYO: start every sampling run with an empty state, also after a run
+        # that was stopped, and do not keep its masks on the GPU.
+        m.add_callback_with_key(CallbacksMP.ON_CLEANUP, BUNDLE_KEY,
+                                lambda _, run=bundle["_rt"]: run.clear())
         if region_lock_strength > 0:
             m.set_model_sampler_post_cfg_function(
                 _make_region_lock(bundle, region_lock_strength,
