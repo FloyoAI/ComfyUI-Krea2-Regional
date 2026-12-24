@@ -12,7 +12,7 @@ What this fork changes on top of 1.2.1. Each place in the code is marked `FLOYO`
   - a region with a LoRA but no prompt, no box, a box outside the picture or an empty mask
   - a `<lora:...>` tag or a `lora_map` line with a typo, a rule that fits no region, a tag in a text box that takes none
   - a caption that was cut off or is not in the expected form
-  - a wrong connection: base LoRAs that do not reach Apply Regional, a sampler that gets only its MODEL or only its CONDITIONING, its MODEL in the Regional Detailer, two Apply Regional nodes in a row
+  - a wrong connection: base LoRAs that do not reach Apply Regional, a sampler that gets its MODEL but not its CONDITIONING, a MODEL output that is not connected, its MODEL in the Regional Detailer, two Apply Regional nodes in a row
 - A file name or a path has to be exact. A LoRA that was deleted is no longer replaced by one with a similar name. A short name in a tag may still stand for the one file it fits.
 - Refuse a LoRA that is blocked for the team, also when its name is only in a text.
 - Use all layers of a base LoRA. The layers that cannot be limited to a region were left out.
@@ -23,7 +23,7 @@ What this fork changes on top of 1.2.1. Each place in the code is marked `FLOYO`
 
 ### Regional Builder
 
-- List a team's own LoRAs, and name every LoRA file in the run on its own (`floyo_lora_1`, ...), so that Floyo fetches the file and checks the team's model rules. The same goes for "Krea2 Regions from Ideogram JSON".
+- List a team's own LoRAs, and name every LoRA file in the run on its own (`floyo_lora_1`, ...), so that Floyo fetches the file and checks the team's model rules. The same goes for "Krea2 Regions from Ideogram JSON". Apply Regional gets `floyo_outputs_in_use`, so that it notices a new wire.
 - LoRA strength 0 turns a LoRA off. It ran at 1.0 while the field showed 0.
 - Show "no prompt" on a region without one.
 - Keep the editor working after Undo on frontends before 1.61.

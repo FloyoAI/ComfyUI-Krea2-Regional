@@ -116,6 +116,9 @@ prompt = {
     7: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json: '{}', lora_map: ['9', 0] } },
     10: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json:
         JSON.stringify({ desc: 'x <lora:people\\anna_v1.5.safetensors: 0.8> <lora:shared:0>' }) } },
+    13: builder({ regions: [] }, { base_prompt: ['14', 0] }),
+    14: { class_type: 'StringConcatenate', inputs: { string_a: ['15', 0], string_b: 'end', loop: ['14', 0] } },
+    15: { class_type: 'PrimitiveStringMultiline', inputs: { value: 'a knight <lora:mychar>' } },
     12: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json:
         '```json\n{"desc": "<lora:people\\\\anna_v1.5.safetensors>"}\n```',
         lora_map: '1 => shared.safetensors @ 0\n2 => mychar.safetensors @ +0.8\n * => softwater@home' } },
@@ -134,8 +137,20 @@ assert.deepEqual(named(prompt[3]), ['krea2_softwatercolor.safetensors']);
 assert.deepEqual(named(prompt[8]), []);
 assert.deepEqual(named(prompt[10]), ['people/anna_v1.5.safetensors'], 'a Windows path in a caption');
 assert.deepEqual(named(prompt[11]), ['mychar.safetensors']);
+assert.deepEqual(named(prompt[13]), ['mychar.safetensors'], 'a text that goes through another node');
 assert.deepEqual(named(prompt[12]), ['people/anna_v1.5.safetensors', 'mychar.safetensors']);
 console.log('PASS names inside texts');
+
+// ---- a new wire at the outputs of Apply Regional changes its inputs, so ComfyUI runs it again
+prompt = { 1: { class_type: 'UNETLoader', inputs: {} }, 9: { class_type: 'Krea2ApplyRegional', inputs: { model: ['1', 0] } },
+    10: { class_type: 'KSampler', inputs: { model: ['9', 0], positive: ['9', 1], seed: 9 } } };
+await app.graphToPrompt();
+assert.equal(prompt[9].inputs.floyo_outputs_in_use, '0,1');
+prompt[10].inputs.model = ['1', 0];
+await app.graphToPrompt();
+assert.equal(prompt[9].inputs.floyo_outputs_in_use, '1');
+assert.deepEqual(prompt[10].inputs, { model: ['1', 0], positive: ['9', 1], seed: 9 }, 'other nodes stay as they are');
+console.log('PASS the outputs of Apply Regional');
 
 // ---- a refresh of the canvas brings new uploads
 await app.ext.refreshComboInNodes(names(...shared, ...own, 'new_upload.safetensors'));

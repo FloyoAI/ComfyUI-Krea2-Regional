@@ -277,7 +277,8 @@ raises(lambda: builder([good, {**box, "desc": "", "loras": row}]),
        "style0.safetensors", "region 2 has no prompt")
 raises(lambda: builder([{**box, "desc": "<lora:style0:0.8>"}]),
        '"style0"', "region 1 has no prompt")
-for off in ({"w": 0.001}, {"x": 1.1, "w": 0.3}, {"x": 1.0, "w": 0.02}):   # the last two: outside
+for off in ({"w": 0.001}, {"x": 1.1, "w": 0.3}, {"x": 1.0, "w": 0.02},   # outside the picture
+            {"w": None}, {"shape": "poly"}, {"shape": "poly", "points": [[0, 0], [1, 1]]}):
     raises(lambda: builder([{**box, "desc": "a sky"}, {**good, **off}]), "region 2 is too small")
     assert len(builder([{**good, **off, "loras": []}, good])) == 1, "without a LoRA it is left out"
 assert len(builder([{**box, "desc": "", "loras": [{**row[0], "strength": 0}]}])) == 0
@@ -305,10 +306,14 @@ raises(lambda: builder([], import_json="Here it is:\n```json\n" + cut_off), "not
 raises(lambda: builder([], import_json="a knight <lora:style0>"), "needs a caption in JSON")
 wrong = [{"elements": [placed]}, {"regions": [good]},   # no part of a caption
          {"high_level_description": "a duel", "elements": [{**placed, "desc": "a knight <lora:style0>"}]},
-         json.loads(caption({**placed, "description": "a knight <lora:style0>"}))]
-for bad in wrong:
-    raises(lambda: builder([], import_json=json.dumps(bad)), "not in the expected form")
-    raises(lambda: ideogram(json.dumps(bad)), "not in the expected form")
+         json.loads(caption({**placed, "description": "a knight <lora:style0>"})),
+         # what a language model makes of it
+         {"compositional_deconstruction": [placed]},
+         {"compositional_deconstruction": {"elements": placed}},
+         {"high_level_description": "a duel", "style_description": "oil paint"}]
+for bad in [json.dumps(w) for w in wrong] + [caption(placed) + " <lora:style0>"]:
+    raises(lambda: builder([], import_json=bad), "not in the expected form")
+    raises(lambda: ideogram(bad), "not in the expected form")
 assert len(builder([good], import_json=cut_off)) == 1, "not read when there are regions"
 raises(lambda: builder([], regions_data='{"regions": ['), "Draw them again")
 
@@ -337,6 +342,9 @@ used_loras = lambda: [(e["label"], e["strength"]) for e in builder.all["result"]
 assert used_loras() == [("time.safetensors", 0.3), ("style0.safetensors", 0.7)]
 shown = json.loads(builder.all["ui"]["k2b_state"][0])["base_loras"]
 assert [r["name"] for r in shown] == ["time.safetensors", "style0"], shown
+off = json.dumps({"base_loras": [{"name": "style0", "strength": 0}]})
+builder([], regions_data=off, import_json=json.dumps(tagged))
+assert used_loras() == [("style0.safetensors", 0.7)], "a row that is off does not count"
 builder([], import_mode="always", **kw)
 assert used_loras() == [("style0.safetensors", 0.7)], "always: the caption decides"
 builder([], base_prompt="a duel <lora:style0:0.7>", background="fog <lora:time>")

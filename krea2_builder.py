@@ -328,7 +328,7 @@ class Krea2RegionalBuilder:
                 picked = state["base_loras"] if import_mode != "always" else []
                 state, fields, base_extra = _caption_to_state(cap)
                 state = normalize_builder_state(state)
-                names = [row["name"] for row in picked]
+                names = [_lora_name(row) for row in picked]
                 state["base_loras"] = picked + [
                     row for row in state["base_loras"] if row["name"] not in names]
                 if keep_brightness is not None:

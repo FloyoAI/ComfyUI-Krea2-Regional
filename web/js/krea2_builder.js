@@ -93,10 +93,14 @@ function loraNames(inputs, prompt) {
             });
         } catch (e) { scan(String(text ?? "")); }
     };
-    // the text of an input, or the texts of the node that is wired into it
-    const texts = (v) => (Array.isArray(v)
-        ? Object.values(prompt[v[0]]?.inputs || {}) : [v])
-        .filter((t) => typeof t === "string");
+    // the text of an input, or the texts of all nodes that are wired into it
+    const texts = (v, seen = new Set()) => {
+        if (!Array.isArray(v)) return typeof v === "string" ? [v] : [];
+        if (seen.has(v[0])) return [];
+        seen.add(v[0]);
+        return Object.values(prompt[v[0]]?.inputs || {})
+            .flatMap((i) => texts(i, seen));
+    };
     let state = null;
     try { state = JSON.parse(inputs.regions_data || "{}"); } catch (e) { /**/ }
     const regions = list(state?.regions);
@@ -136,6 +140,16 @@ app.graphToPrompt = async function (...args) {
                 .forEach((file, i) => {
                     n.inputs["floyo_lora_" + (i + 1)] = file;
                 });
+        // Apply Regional stops when its CONDITIONING is used but its MODEL is
+        // not. ComfyUI keeps the result of a node whose inputs stay the same,
+        // so name the outputs in use: a new wire then runs the node again.
+        const wires = Object.values(prompt)
+            .flatMap((n) => Object.values(n?.inputs || {}))
+            .filter(Array.isArray);
+        for (const [id, n] of Object.entries(prompt))
+            if (n?.class_type === "Krea2ApplyRegional" && n.inputs)
+                n.inputs.floyo_outputs_in_use = [0, 1].filter((o) =>
+                    wires.some((v) => v[0] === id && v[1] === o)).join();
     } catch (e) {
         console.error("[Krea2Regional] could not name the LoRA files", e);
     }

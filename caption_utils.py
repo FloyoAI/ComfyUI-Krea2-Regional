@@ -56,11 +56,15 @@ def _read_caption(text: str):
                 "if a language model writes it.")
         return None
     cd = cap.get("compositional_deconstruction") or {}
-    read = [cap.get("high_level_description"), cd.get("background")]
-    read += [e.get("desc") for e in cd.get("elements") or []
-             if isinstance(e, dict)]
-    tags = lambda part: len(_extract_lora_tags(json.dumps(part))[1])
-    if not _CAPTION_PARTS & cap.keys() or tags(cap) > tags(read):
+    elements = (cd.get("elements") or []) if isinstance(cd, dict) else None
+    fits = (_CAPTION_PARTS & cap.keys() and isinstance(elements, list)
+            and isinstance(cap.get("style_description") or {}, dict))
+    if fits:
+        read = [cap.get("high_level_description"), cd.get("background")]
+        read += [e.get("desc") for e in elements if isinstance(e, dict)]
+        tags = lambda part: len(_extract_lora_tags(part)[1])
+        fits = tags(text) <= tags(json.dumps(read))
+    if not fits:
         raise ValueError(
             "The caption is not in the expected form, so its regions or LoRAs "
             "would be missing. The regions belong into "
@@ -326,7 +330,7 @@ def normalize_builder_state(raw):
     Every state entry point (widget JSON, caption import, migrations) goes
     through here. Guarantees: dict root; `regions` and `base_loras` lists;
     each region a dict with a valid shape — rects have four finite,
-    clamped, positive-area x/y/w/h; polys have >=3 finite clamped points
+    clamped x/y/w/h; polys have finite clamped points
     (bbox fields recomputed); desc/text coerced to str; rtype in
     {obj, text}; lora rows normalized. Malformed entries are skipped with
     a warning instead of crashing the node. Unknown fields are preserved.
@@ -363,26 +367,20 @@ def normalize_builder_state(raw):
                     x, y = _finite(p[0]), _finite(p[1])
                     if x is not None and y is not None:
                         good.append([_clamp01(x), _clamp01(y)])
-            if len(good) < 3:
-                skipped += 1
-                continue
+            # FLOYO: a region without an area was dropped in here, with its
+            # LoRAs. The Builder leaves it out, or stops when it has one.
             r["points"] = good
-            xs = [p[0] for p in good]
-            ys = [p[1] for p in good]
+            xs = [p[0] for p in good] or [0.0]
+            ys = [p[1] for p in good] or [0.0]
             r["x"], r["y"] = min(xs), min(ys)
             r["w"] = max(xs) - min(xs)
             r["h"] = max(ys) - min(ys)
         else:
             vals = [_finite(r.get(k)) for k in ("x", "y", "w", "h")]
-            if any(v is None for v in vals):
-                skipped += 1
-                continue
-            x, y, w, h = vals
+            x, y, w, h = [v or 0.0 for v in vals]
             x, y = _clamp01(x), _clamp01(y)
             w = min(max(w, 0.0), 1.0 - x)
             h = min(max(h, 0.0), 1.0 - y)
-            # FLOYO: one without an area was dropped here, with its LoRAs. The
-            # Builder leaves it out, or stops when it has one.
             r["shape"] = "rect"
             r.update(x=x, y=y, w=w, h=h)
             r.pop("points", None)
