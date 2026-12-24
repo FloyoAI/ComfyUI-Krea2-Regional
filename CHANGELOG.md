@@ -9,10 +9,10 @@ What this fork changes on top of 1.2.1. Each place in the code is marked `FLOYO`
 - Read LoRAs that use the diffusers layer names, and LoRAs from fal's Krea 2 trainer. They had no effect.
 - Stop the run with a clear message when a LoRA would change nothing. It was skipped with a line in the server log, and the run succeeded without it. These are errors now:
   - a LoRA that is not found, that fits several files, or that was trained for another model
-  - a region with a LoRA but no prompt, no box or an empty mask
+  - a region with a LoRA but no prompt, no box, a box outside the picture or an empty mask
   - a `<lora:...>` tag or a `lora_map` line with a typo, a rule that fits no region, a tag in a text box that takes none
-  - a caption that was cut off
-  - a wrong connection: base LoRAs that do not reach Apply Regional, a sampler without its CONDITIONING, its MODEL in the Regional Detailer, two Apply Regional nodes in a row
+  - a caption that was cut off or is not in the expected form
+  - a wrong connection: base LoRAs that do not reach Apply Regional, a sampler that gets only its MODEL or only its CONDITIONING, its MODEL in the Regional Detailer, two Apply Regional nodes in a row
 - A file name or a path has to be exact. A LoRA that was deleted is no longer replaced by one with a similar name. A short name in a tag may still stand for the one file it fits.
 - Refuse a LoRA that is blocked for the team, also when its name is only in a text.
 - Use all layers of a base LoRA. The layers that cannot be limited to a region were left out.

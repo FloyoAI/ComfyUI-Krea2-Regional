@@ -26,13 +26,13 @@ import torch
 try:
     from .caption_utils import (_LORA_TAG_RE, _clamp01, _encode, _extract_lora_tags,
                                   normalize_builder_state,
-                                  _load_lora_entry, _loads_caption,
+                                  _load_lora_entry, _read_caption,
                                   _lora_without_region, _note_base_loras,
                                   _poly_mask, _rect_mask)
 except ImportError:  # standalone (tests)
     from caption_utils import (_LORA_TAG_RE, _clamp01, _encode, _extract_lora_tags,
                                  normalize_builder_state,
-                                 _load_lora_entry, _loads_caption,
+                                 _load_lora_entry, _read_caption,
                                  _lora_without_region, _note_base_loras,
                                  _poly_mask, _rect_mask)
 
@@ -316,7 +316,7 @@ class Krea2RegionalBuilder:
         fields, base_extra, imported = {}, [], False
         if import_json and import_json.strip():
             if import_mode == "always" or not state["regions"]:
-                cap = _loads_caption(import_json)
+                cap = _read_caption(import_json)
                 if cap is None:
                     # FLOYO: the text was left out without a word
                     raise ValueError(
@@ -391,7 +391,8 @@ class Krea2RegionalBuilder:
                     raise _lora_without_region(names, (
                         f"region {number} has no prompt. Type what is in "
                         "that region, or remove the LoRA." if not prompt else
-                        f"region {number} is too small. Draw it larger."))
+                        f"region {number} is too small, or outside the "
+                        "picture. Draw it again."))
                 skipped_empty += not prompt
                 continue
             loras = _dedup_loras(
@@ -467,7 +468,8 @@ class Krea2RegionalBuilder:
         mask_batch = (torch.stack(masks) if masks
                       else torch.zeros(1, height, width))
         return {"ui": ui,
-                "result": (all_regions, _note_base_loras(base_cond, base_loras),
+                "result": (all_regions,
+                           _note_base_loras(base_cond, regions, base_loras),
                            base_loras, mask_batch,
                            base_text, "\n".join(region_texts),
                            width, height)}

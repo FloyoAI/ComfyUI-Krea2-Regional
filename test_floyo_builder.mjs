@@ -116,6 +116,9 @@ prompt = {
     7: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json: '{}', lora_map: ['9', 0] } },
     10: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json:
         JSON.stringify({ desc: 'x <lora:people\\anna_v1.5.safetensors: 0.8> <lora:shared:0>' }) } },
+    12: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json:
+        '```json\n{"desc": "<lora:people\\\\anna_v1.5.safetensors>"}\n```',
+        lora_map: '1 => shared.safetensors @ 0\n2 => mychar.safetensors @ +0.8\n * => softwater@home' } },
     11: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json: '{"desc": "<lora:\\u006dychar>"}' } },
     8: { class_type: 'PrimitiveStringMultiline', inputs: { value: 'text <lora:softwater> text' } },
     9: { class_type: 'PrimitiveStringMultiline', inputs: { value: '1 => mychar\n2 => shared @ 0.5' } },
@@ -131,6 +134,7 @@ assert.deepEqual(named(prompt[3]), ['krea2_softwatercolor.safetensors']);
 assert.deepEqual(named(prompt[8]), []);
 assert.deepEqual(named(prompt[10]), ['people/anna_v1.5.safetensors'], 'a Windows path in a caption');
 assert.deepEqual(named(prompt[11]), ['mychar.safetensors']);
+assert.deepEqual(named(prompt[12]), ['people/anna_v1.5.safetensors', 'mychar.safetensors']);
 console.log('PASS names inside texts');
 
 // ---- a refresh of the canvas brings new uploads

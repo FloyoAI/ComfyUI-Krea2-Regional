@@ -18,13 +18,13 @@ import torch
 try:
     from .caption_utils import (
         _base_prompt, _bbox_to_frac, _element_prompt, _encode,
-        _extract_lora_tags, _load_lora_entry, _loads_caption,
+        _extract_lora_tags, _load_lora_entry, _read_caption,
         _lora_without_region, _loras_for_region, _note_base_loras,
         _parse_lora_map, _rect_mask)
 except ImportError:  # standalone (tests)
     from caption_utils import (
         _base_prompt, _bbox_to_frac, _element_prompt, _encode,
-        _extract_lora_tags, _load_lora_entry, _loads_caption,
+        _extract_lora_tags, _load_lora_entry, _read_caption,
         _lora_without_region, _loras_for_region, _note_base_loras,
         _parse_lora_map, _rect_mask)
 
@@ -117,7 +117,7 @@ class Krea2RegionsFromIdeogram:
                         f'the lora_map rule "{rule[0]}" fits no region. Check '
                         "it against the descriptions in the caption."))
 
-        cap = _loads_caption(caption_json)
+        cap = _read_caption(caption_json)
         if cap is None:
             check_rules()
             # not JSON -> treat the whole string as a plain base prompt
@@ -135,7 +135,7 @@ class Krea2RegionsFromIdeogram:
                 if entry:
                     base_loras.append(entry)
             return (list(prev_regions or []),
-                    _note_base_loras(_encode(clip, base_text), base_loras),
+                    _note_base_loras(_encode(clip, base_text), [], base_loras),
                     base_loras, torch.zeros(1, height, width), base_text, "")
 
         cd = cap.get("compositional_deconstruction") or {}
@@ -198,7 +198,7 @@ class Krea2RegionsFromIdeogram:
         all_regions = list(prev_regions or []) + regions
         mask_batch = (torch.stack(masks) if masks
                       else torch.zeros(1, height, width))
-        return (all_regions, _note_base_loras(base_cond, base_loras),
+        return (all_regions, _note_base_loras(base_cond, regions, base_loras),
                 base_loras, mask_batch, base_text,
                 "\n".join(region_texts))
 

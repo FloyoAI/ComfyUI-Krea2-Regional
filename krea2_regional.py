@@ -1419,6 +1419,7 @@ class Krea2ApplyRegional:
                                 "globally' keeps their full effect but it "
                                 "touches the whole image."}),
             },
+            "hidden": {"prompt": "PROMPT", "node_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("MODEL", "CONDITIONING")
@@ -1431,20 +1432,30 @@ class Krea2ApplyRegional:
               region_lock_strength=0.35, region_lock_start=0.25,
               region_lock_end=0.70, restrict_end_percent=1.0,
               unmaskable_layers="apply globally", base_loras=None,
-              dynamic_vram_mode="regional safe"):
+              dynamic_vram_mode="regional safe", prompt=None, node_id=None):
         if len(conditioning) != 1:
             logging.warning("[Krea2Regional] base conditioning has %d entries; "
                             "using the first.", len(conditioning))
         base_cond, base_extra = conditioning[0][0], dict(conditioning[0][1])
 
-        # FLOYO: three ways to lose LoRAs without an error
+        # FLOYO: four ways to lose LoRAs without an error
+        used = [v[1] for n in (prompt or {}).values()
+                for v in n.get("inputs", {}).values()
+                if isinstance(v, list) and len(v) == 2 and v[0] == node_id]
+        if 1 in used and 0 not in used:
+            raise ValueError(
+                "The regions and their LoRAs would not be used: connect the "
+                "MODEL output of Krea2 Apply Regional to the sampler, next to "
+                "its CONDITIONING output.")
         connected = [e["label"] for e in base_loras or []]
-        lost = [n for n in base_extra.pop(BASE_LORAS_KEY, [])
-                if n not in connected]
+        lost = dict.fromkeys(
+            n for part in [base_extra] + list(regions)
+            for n in part.get(BASE_LORAS_KEY, []) if n not in connected)
         if lost:
             raise _lora_without_region(lost, (
                 "it is for the whole picture. Connect the base_loras output of "
-                "the node with the regions to Krea2 Apply Regional."))
+                "its node to Krea2 Apply Regional, or to extra_base_loras of "
+                "the next Builder."))
         if BUNDLE_KEY in model.model_options.get("transformer_options", {}):
             raise ValueError(
                 "This model already went through a Krea2 Apply Regional node, "

@@ -36,14 +36,38 @@ def _loads_caption(text: str):
                 data = json.loads(s[a:b + 1])
                 return data if isinstance(data, dict) else None
             except json.JSONDecodeError:
-                pass
-        if re.search(r'\{\s*"', s):
-            # FLOYO: the run went on without the caption's regions and LoRAs
+                return None
+    return None
+
+
+_CAPTION_PARTS = {"high_level_description", "style_description",
+                  "compositional_deconstruction"}
+
+
+def _read_caption(text: str):
+    """FLOYO: _loads_caption, but a caption whose regions or LoRAs would be
+    missing is an error. The run went on without them. None: not a caption."""
+    cap = _loads_caption(text)
+    if cap is None:
+        if re.search(r'\{\s*"', text or ""):
             raise ValueError(
                 "The caption is not complete JSON, so its regions and LoRAs "
                 "would be missing. Make it again, with a higher token limit "
                 "if a language model writes it.")
-    return None
+        return None
+    cd = cap.get("compositional_deconstruction") or {}
+    read = [cap.get("high_level_description"), cd.get("background")]
+    read += [e.get("desc") for e in cd.get("elements") or []
+             if isinstance(e, dict)]
+    tags = lambda part: len(_extract_lora_tags(json.dumps(part))[1])
+    if not _CAPTION_PARTS & cap.keys() or tags(cap) > tags(read):
+        raise ValueError(
+            "The caption is not in the expected form, so its regions or LoRAs "
+            "would be missing. The regions belong into "
+            "compositional_deconstruction > elements, each with a desc and a "
+            "bbox. A LoRA tag belongs into a desc, the high_level_description "
+            "or the background.")
+    return cap
 
 
 def _bbox_to_frac(bbox, coord_mode, bbox_order, width, height):
@@ -357,9 +381,8 @@ def normalize_builder_state(raw):
             x, y = _clamp01(x), _clamp01(y)
             w = min(max(w, 0.0), 1.0 - x)
             h = min(max(h, 0.0), 1.0 - y)
-            if w <= 0.0 or h <= 0.0:
-                skipped += 1
-                continue
+            # FLOYO: one without an area was dropped here, with its LoRAs. The
+            # Builder leaves it out, or stops when it has one.
             r["shape"] = "rect"
             r.update(x=x, y=y, w=w, h=h)
             r.pop("points", None)
@@ -458,11 +481,12 @@ def _lora_without_region(names, why: str):
 BASE_LORAS_KEY = "krea2_base_loras"
 
 
-def _note_base_loras(cond, base_loras):
-    """FLOYO: put the names of the base LoRAs into the base conditioning. Apply
-    Regional compares them with its base_loras input: when that output was not
-    connected, the run went on without them."""
-    cond[0][1][BASE_LORAS_KEY] = [e["label"] for e in base_loras]
+def _note_base_loras(cond, regions, base_loras):
+    """FLOYO: put the names of a node's base LoRAs into its base conditioning
+    and its regions. Apply Regional compares them with its base_loras input:
+    when that output was not connected, the run went on without them."""
+    for part in [cond[0][1]] + regions:
+        part[BASE_LORAS_KEY] = [e["label"] for e in base_loras]
     return cond
 
 

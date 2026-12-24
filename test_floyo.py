@@ -277,7 +277,9 @@ raises(lambda: builder([good, {**box, "desc": "", "loras": row}]),
        "style0.safetensors", "region 2 has no prompt")
 raises(lambda: builder([{**box, "desc": "<lora:style0:0.8>"}]),
        '"style0"', "region 1 has no prompt")
-raises(lambda: builder([{**good, "w": 0.001}]), "region 1 is too small")
+for off in ({"w": 0.001}, {"x": 1.1, "w": 0.3}, {"x": 1.0, "w": 0.02}):   # the last two: outside
+    raises(lambda: builder([{**box, "desc": "a sky"}, {**good, **off}]), "region 2 is too small")
+    assert len(builder([{**good, **off, "loras": []}, good])) == 1, "without a LoRA it is left out"
 assert len(builder([{**box, "desc": "", "loras": [{**row[0], "strength": 0}]}])) == 0
 
 
@@ -287,6 +289,12 @@ def caption(*elements):
 
 placed = {"type": "obj", "desc": "a knight", "bbox": [0, 0, 1000, 500]}
 unplaced = {"type": "obj", "desc": "a wizard <lora:style0>"}
+def ideogram(cap_json, lora_map=""):
+    return ideogram_bridge.Krea2RegionsFromIdeogram().build(
+        Clip(), cap_json, 64, 64, 0, 0, "normalized", "yx", lora_map,
+        True, True, False, "", "", "")[0]
+
+
 outside = {**unplaced, "bbox": [100, 1100, 800, 1400]}   # pixels of a wide picture
 for bad in (unplaced, outside):
     raises(lambda: builder([], import_json=caption(placed, bad)), '"style0"', "no box inside")
@@ -295,14 +303,14 @@ cut_off = caption({**placed, "desc": "a knight <lora:style0>"})[:-9]
 raises(lambda: builder([], import_json=cut_off), "not complete JSON")
 raises(lambda: builder([], import_json="Here it is:\n```json\n" + cut_off), "not complete JSON")
 raises(lambda: builder([], import_json="a knight <lora:style0>"), "needs a caption in JSON")
+wrong = [{"elements": [placed]}, {"regions": [good]},   # no part of a caption
+         {"high_level_description": "a duel", "elements": [{**placed, "desc": "a knight <lora:style0>"}]},
+         json.loads(caption({**placed, "description": "a knight <lora:style0>"}))]
+for bad in wrong:
+    raises(lambda: builder([], import_json=json.dumps(bad)), "not in the expected form")
+    raises(lambda: ideogram(json.dumps(bad)), "not in the expected form")
 assert len(builder([good], import_json=cut_off)) == 1, "not read when there are regions"
 raises(lambda: builder([], regions_data='{"regions": ['), "Draw them again")
-
-
-def ideogram(cap_json, lora_map=""):
-    return ideogram_bridge.Krea2RegionsFromIdeogram().build(
-        Clip(), cap_json, 64, 64, 0, 0, "normalized", "yx", lora_map,
-        True, True, False, "", "", "")[0]
 
 
 assert ideogram(caption(placed), "KNIGHT => style0 @ 0.5")[0]["loras"][0]["strength"] == 0.5
@@ -531,7 +539,14 @@ for node in (lambda **kw: builder([good], **kw) and builder.all["result"],
         patcher(base), conditioning, regions, False, base_loras=loras)
     raises(lambda: join(None), '"time.safetensors"', "Connect the base_loras output")
     raises(lambda: join(lora("style0.safetensors")), '"time.safetensors"')
-    assert kr.BASE_LORAS_KEY not in join(base_loras)[1][0][1]
+    join(base_loras)
+    # with a base conditioning from another node, and with a second Builder behind it
+    raises(lambda: apply(regions), '"time.safetensors"', "Connect the base_loras output")
+    apply(regions, base_loras)
+    chained = builder([good], prev_regions=regions)
+    raises(lambda: apply(chained), '"time.safetensors"', "extra_base_loras")
+    chained = builder([good], prev_regions=regions, extra_base_loras=base_loras)
+    apply(chained, builder.all["result"][2])
     regions, conditioning, base_loras = node()[:3]
     join(None)
 print("12) base LoRAs: ok")
@@ -552,6 +567,11 @@ apply(region(void))
 apply(region(torch.cat([left, void]), lora("first.safetensors")))
 raises(lambda: kr.Krea2ApplyRegional().apply(apply(one)[0], cond, one, False),
        "chain the regions with prev_regions")
+sampler = {"inputs": {"model": ["1", 0], "positive": ["9", 1], "seed": 9, "names": ["9", "x", "y"]}}
+raises(lambda: apply(one, prompt={"10": sampler}, node_id="9"), "connect the MODEL output")
+apply(one, prompt={"10": sampler, "11": {"inputs": {"model": ["9", 0]}}}, node_id="9")
+apply(one, prompt={"11": {"inputs": {"model": ["9", 0]}}}, node_id="9")
+apply(one, prompt={"10": sampler}, node_id="8")
 print("13) strength 0, an empty mask and a chained Apply Regional: ok")
 
 # ---- ComfyUI's real KSampler on the small model

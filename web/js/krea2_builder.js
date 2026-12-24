@@ -59,7 +59,7 @@ const MODEL_FILE = /\.(safetensors|sft|pt|pth|ckpt|bin)$/i;
 function loraFiles(name) {
     const all = LORA_LIST || [];
     if (all.includes(name)) return [name];
-    const norm = (n) => n.replace(/\\/g, "/").toLowerCase();
+    const norm = (n) => n.replace(/\\+/g, "/").toLowerCase();
     const want = norm(name);
     for (const file of [want, want + ".safetensors"]) {
         const exact = all.filter((n) => norm(n) === file);
@@ -106,10 +106,13 @@ function loraNames(inputs, prompt) {
         texts(v).forEach(tags);
     if (inputs.import_mode === "always" || !regions.length)
         texts(inputs.import_json).forEach(tags);
-    for (const line of texts(inputs.lora_map).join("\n").split("\n"))
-        if (line.includes("=>") && !line.trim().startsWith("#"))
-            names.push(line.split("=>").slice(1).join("=>")
-                .replace(/@\s*[-\d.]+\s*$/, ""));
+    for (const line of texts(inputs.lora_map).join("\n").split("\n")) {
+        const [, rule] = line.trim().match(/^[^#].*?=>(.*)$/) || [];
+        const at = rule?.lastIndexOf("@") ?? -1;
+        const strength = at < 0 ? NaN : Number(rule.slice(at + 1));
+        if (rule && strength !== 0)
+            names.push(Number.isNaN(strength) ? rule : rule.slice(0, at));
+    }
     return names.map((n) => String(n || "").trim())
         .filter((n) => n && n.toLowerCase() !== "none");
 }
