@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.2.1.1 (Floyo) — 2026-12-24
+
+What this fork changes on top of 1.2.1. Each place in the code is marked `FLOYO`. Tests: `test_floyo.py` and `test_floyo_builder.mjs`.
+
+### LoRAs
+
+- Read LoRAs that use the diffusers layer names, and LoRAs from fal's Krea 2 trainer. They had no effect.
+- Stop the run with a clear message when a LoRA is not found, when its name fits several files, or when none of its layers can be used on Krea 2. Such a LoRA was skipped with a line in the server log. This covers the Builder, the plain nodes, the Ideogram node and the Regional Detailer.
+
+### Regional Builder
+
+- List a team's own LoRAs, and name every LoRA file in the run on its own (`floyo_lora_1`, ...), so that Floyo fetches the file and applies the team's model rules.
+- Keep the editor working after Undo on frontends before 1.61.
+- Leave out what cannot work on Floyo: the Caption and Grab BG buttons and the LoRA info panel. The pack adds no HTTP route.
+
+### Apply Regional
+
+- Make `adaptive_masks` work. ComfyUI copies the run's data for every model call, so what the first steps learned was lost, and "refine boxes" (the default) and "free (ignore boxes)" gave the same picture as "off" (upstream issue #3).
+- Run `krea2_turbo_bf16` in the default memory mode. It stopped with "mat1 and mat2 must have the same dtype".
+- Keep at most 2 GB of LoRA files in memory (was 12 GB), because our workers are shared.
+
 ## 1.2.1 — 2026-11-05
 
 ### Regional Builder
