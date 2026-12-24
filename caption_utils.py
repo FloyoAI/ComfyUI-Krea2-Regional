@@ -228,11 +228,15 @@ def _extract_lora_tags(text: str):
 def _parse_lora_map(text: str):
     """-> list of (matcher, lora_name, strength)."""
     rules = []
-    for line in (text or "").splitlines():
+    for number, line in enumerate((text or "").splitlines(), 1):
         line = line.strip()
-        if not line or line.startswith("#") or "=>" not in line:
+        if not line or line.startswith("#"):
             continue
-        matcher, rhs = line.split("=>", 1)
+        matcher, arrow, rhs = line.partition("=>")
+        if not (matcher.strip() and arrow and rhs.split("@")[0].strip()):
+            # FLOYO: a line with a typo was left out without a word
+            raise ValueError(f"lora_map, line {number}: write it like this: "
+                             "wizard => mychar @ 0.8")
         name, strength = rhs, 1.0
         if "@" in rhs:
             name, s = rhs.rsplit("@", 1)
@@ -369,15 +373,13 @@ def _resolve_lora_name(name: str):
     if name in candidates:
         return name
     norm = name.replace("\\", "/").lower()
-    files = {c.replace("\\", "/").lower(): c for c in candidates}
-    for exact in (norm, norm + ".safetensors"):
-        if exact in files:
-            return files[exact]
-    fits = []
-    if "/" not in norm and not norm.endswith(_MODEL_FILE_ENDS):
-        fits = [c for f, c in files.items()
-                if f.rsplit("/", 1)[-1].rsplit(".", 1)[0] == norm]
-        fits = fits or [c for f, c in files.items() if norm in f]
+    files = [(c.replace("\\", "/").lower(), c) for c in candidates]
+    fits = ([c for f, c in files if f == norm]
+            or [c for f, c in files if f == norm + ".safetensors"])
+    if not fits and "/" not in norm and not norm.endswith(_MODEL_FILE_ENDS):
+        fits = ([c for f, c in files
+                 if f.rsplit("/", 1)[-1].rsplit(".", 1)[0] == norm]
+                or [c for f, c in files if norm in f])
     if len(fits) == 1:
         return fits[0]
     if fits:
@@ -467,6 +469,13 @@ def _loras_for_region(idx0, desc, inline_tags, rules, used):
 
 
 def _encode(clip, text: str):
+    # FLOYO: a tag that is still in the text would do nothing, or be drawn
+    tag = _LORA_TAG_RE.search(text)
+    if tag:
+        raise ValueError(
+            f'"{tag.group(0)}" is in a text box that takes no LoRA tags. Put '
+            "it into a region prompt, the high-level description or the "
+            "background, or pick the LoRA from a list.")
     tokens = clip.tokenize(text)
     cond = clip.encode_from_tokens_scheduled(tokens)
     return cond  # CONDITIONING: [[tensor, dict], ...]

@@ -58,7 +58,8 @@ def krea2(dtype=torch.float32):
 
 
 def patcher(model):
-    return comfy.model_patcher.ModelPatcher(model, load_device="cpu", offload_device="cpu")
+    cpu = torch.device("cpu")
+    return comfy.model_patcher.ModelPatcher(model, load_device=cpu, offload_device=cpu)
 
 
 def raises(fn, *parts):
@@ -185,7 +186,10 @@ save("qwen.safetensors", {
 save("qwen_lokr.safetensors", {
     "transformer.transformer_blocks.0.attn.to_q.lokr_w1": torch.ones(4, 4),
     "transformer.transformer_blocks.0.attn.to_q.lokr_w2": torch.ones(12, 12)})
-for name in ("flux", "loha", "qwen", "qwen_lokr"):
+save("conv.safetensors", {
+    "diffusion_model.first.lora_A.weight": torch.ones(4, 64, 1, 1),
+    "diffusion_model.first.lora_B.weight": torch.ones(64, 4, 1, 1)})
+for name in ("flux", "loha", "qwen", "qwen_lokr", "conv"):
     raises(lambda: picture(name + ".safetensors"), f'LoRA "{name}.safetensors"',
            "no layer that fits Krea 2")
 # only layers that cannot be masked: used for the whole picture, or an error
@@ -218,6 +222,7 @@ for typed in ("gone.safetensors", "gone",
 raises(lambda: cap._resolve_lora_name("hero"),
        "a/hero.safetensors, b/hero.safetensors")
 raises(lambda: cap._resolve_lora_name("detail"), "more than one file")
+raises(lambda: cap._resolve_lora_name("EVA"), "Eva.safetensors, eva.safetensors")
 print("4) missing and ambiguous LoRA names are errors: ok")
 
 # ---- a LoRA that is blocked for the team, named in a text only
@@ -227,6 +232,7 @@ floyo.floyo = types.SimpleNamespace(restricted_open_source_filenames=["style0.sa
 before = {k: sys.modules.get(k) for k in ("floyo", "floyo.floyo")}
 sys.modules.update({"floyo": floyo, "floyo.floyo": floyo.floyo})
 raises(lambda: cap._load_lora_entry("style0", 1.0), "blocked for your team")
+raises(lambda: kr.Krea2LoRA().build("style0.safetensors", 1.0), "blocked for your team")
 assert cap._load_lora_entry("time", 1.0)["label"] == "time.safetensors"
 floyo.floyo.restricted_open_source_filenames = None
 assert cap._load_lora_entry("style0", 1.0)["label"] == "style0.safetensors"
@@ -252,7 +258,8 @@ def builder(regions, **kw):
              base_prompt="", background="", aesthetics="", lighting="",
              medium="", region_append="", import_mode="when empty",
              regions_data=json.dumps({"regions": regions}), layout_in_base="off")
-    return krea2_builder.Krea2RegionalBuilder().build(**{**a, **kw})["result"][0]
+    builder.all = krea2_builder.Krea2RegionalBuilder().build(**{**a, **kw})
+    return builder.all["result"][0]
 
 
 row = [{"name": "style0.safetensors", "strength": 1.0}]
@@ -264,6 +271,7 @@ raises(lambda: builder([good, {**box, "desc": "", "loras": row}]),
 raises(lambda: builder([{**box, "desc": "<lora:style0:0.8>"}]),
        '"style0"', "region 1 has no prompt")
 raises(lambda: builder([{**good, "w": 0.001}]), "region 1 is too small")
+assert len(builder([{**box, "desc": "", "loras": [{**row[0], "strength": 0}]}])) == 0
 
 
 def caption(*elements):
@@ -286,6 +294,27 @@ raises(lambda: ideogram(caption(placed), "wizard => style0"), 'rule "wizard" fit
 raises(lambda: ideogram(caption(placed), "2 => style0"), 'rule "2" fits no region')
 raises(lambda: ideogram("just a text", "* => style0"), 'rule "*" fits no region')
 raises(lambda: ideogram(caption(placed, unplaced)), "has no box")
+for typo in ("wizard -> style0", "=> style0", "wizard =>", "# note\nwizard => @ 0.5"):
+    raises(lambda: ideogram(caption(placed), typo), "lora_map, line", "wizard => mychar")
+
+# base LoRAs: picked in the editor before a caption comes in, or typed as a tag
+picked = json.dumps({"regions": [], "base_loras": [{"name": "time.safetensors", "strength": 0.3}]})
+tagged = json.loads(caption(placed))
+tagged["high_level_description"] = "a duel <lora:style0:0.7>"
+kw = dict(regions_data=picked, import_json=json.dumps(tagged))
+builder([], **kw)
+used_loras = lambda: [(e["label"], e["strength"]) for e in builder.all["result"][2]]
+assert used_loras() == [("time.safetensors", 0.3), ("style0.safetensors", 0.7)]
+shown = json.loads(builder.all["ui"]["k2b_state"][0])["base_loras"]
+assert [r["name"] for r in shown] == ["time.safetensors", "style0"], shown
+builder([], import_mode="always", **kw)
+assert used_loras() == [("style0.safetensors", 0.7)], "always: the caption decides"
+builder([], base_prompt="a duel <lora:style0:0.7>", background="fog <lora:time>")
+assert used_loras() == [("style0.safetensors", 0.7), ("time.safetensors", 1.0)]
+assert builder.all["result"][4] == "a duel. fog"
+builder([], base_prompt="line one\n\nline two")
+assert builder.all["result"][4] == "line one\n\nline two", "a text without a tag stays as it is"
+raises(lambda: builder([good], region_append="oil paint <lora:style0>"), "takes no LoRA tags")
 print("6) a LoRA never disappears with its region: ok")
 
 # ---- Regional Detailer: the LoRA is used, and one that does not fit is an error
@@ -302,6 +331,7 @@ class Vae:
     decode = staticmethod(lambda img: img)
 
 
+ksampler = kd.nodes.common_ksampler
 kd.nodes.common_ksampler = sample
 
 
@@ -318,6 +348,7 @@ detail("style5.safetensors")   # diffusers names
 assert used == [len(LAYERS)] * 2, used
 raises(lambda: detail("flux.safetensors"), 'LoRA "flux.safetensors"')
 raises(lambda: detail("qwen.safetensors"), 'LoRA "qwen.safetensors"')
+kd.nodes.common_ksampler = ksampler
 print("7) Regional Detailer uses the LoRA or stops: ok")
 
 # ---- a bf16 file with some float32 layers, as krea2_turbo_bf16 is
@@ -350,6 +381,14 @@ assert kr._cast_mixed_weights(patcher(quantized)).force_cast_weights is False
 print("8) bf16 file with float32 layers runs, quantized files untouched: ok")
 
 # ---- a whole sampling run, with the options made the way comfy.samplers does it
+def held(m):
+    """What a model still holds of its last run."""
+    return (list(kr._ADD_CACHE)
+            + list(m.model_options["transformer_options"][kr.BUNDLE_KEY]["_rt"])
+            + [k for k, layer in m.object_patches.items()
+               if layer.__dict__.get("_k2b_cast")])
+
+
 def sample_run(m, c, steps=(1.0, 0.8, 0.6, 0.4), stop_after=None, negative=None,
                noise=None):
     """-> the output of the last step. negative: the conditioning of the calls
@@ -422,7 +461,7 @@ m, c = apply(one, adaptive_masks="refine boxes", region_lock_strength=1.0,
 first = sample_run(m, c)
 sample_run(m, c, stop_after=1, noise=torch.randn_like(x))
 assert torch.equal(sample_run(m, c), first), "a stopped run must leave nothing behind"
-assert not kr._ADD_CACHE and not m.model_options["transformer_options"][kr.BUNDLE_KEY]["_rt"]
+assert not held(m), held(m)
 print("10) every run starts fresh and leaves nothing on the GPU: ok")
 
 # ---- the main case: two characters, each LoRA in its own half
@@ -455,4 +494,35 @@ both = krea2_builder._dedup_loras(
     krea2_builder._entries([{"name": "style0", "strength": 0.4}]) + lora("style0.safetensors"))
 assert [e["strength"] for e in both] == [0.4], "the same LoRA from two places counts once"
 print("12) base LoRAs: ok")
+
+# ---- strength 0 is off, also for a LoRA that does not fit
+assert torch.equal(sample_run(*apply(region(left, lora("qwen.safetensors", 0.0)),
+                                     lora("time.safetensors", 0.0))),
+                   sample_run(*apply(nothing)))
+
+# ---- two more ways to lose a LoRA without a word
+empty = region(torch.zeros_like(left), lora("first.safetensors"))
+raises(lambda: apply(empty), '"first.safetensors"', "the mask of region 1 is empty")
+apply(empty, adaptive_masks="free (ignore boxes)")
+raises(lambda: kr.Krea2ApplyRegional().apply(apply(one)[0], cond, one, False),
+       "chain the regions with prev_regions")
+print("13) strength 0, an empty mask and a chained Apply Regional: ok")
+
+# ---- ComfyUI's real KSampler on the small model
+adapt = apply(one, adaptive_masks="refine boxes", region_lock_strength=0.5)
+
+
+def real(positive, negative, cfg=1.0):
+    return ksampler(adapt[0], 1, 4, cfg, "euler", "simple", [[positive, {}]],
+                    [[negative, {}]], {"samples": torch.zeros(1, 16, 16, 16)})[0]["samples"]
+
+
+first = real(adapt[1], cond[0][0])
+assert first.isfinite().all() and torch.equal(real(adapt[1], cond[0][0]), first)
+assert real(adapt[1], cond[0][0], cfg=2.0).isfinite().all()
+assert real(adapt[1], torch.zeros_like(adapt[1]), cfg=2.0).isfinite().all()
+assert torch.equal(real(adapt[1], cond[0][0]), first) and not held(adapt[0])
+for negative in (cond[0][0], torch.zeros_like(adapt[1])):   # the Builder's base_conditioning
+    raises(lambda: real(cond[0][0], negative), "CONDITIONING output of Krea2 Apply Regional")
+print("14) the real KSampler: ok")
 print("\nall floyo tests passed")

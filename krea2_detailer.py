@@ -532,6 +532,8 @@ class Krea2RegionalDetailer:
                 for e in reg.get("loras") or []:
                     # FLOYO: a LoRA that fails or does not fit stops the run.
                     # It was skipped with a line in the server log.
+                    if not e.get("strength", 1.0):
+                        continue
                     m_model = _apply_to_whole_picture(
                         m_model, e["sd"], e.get("strength", 1.0),
                         e.get("label", "?"))

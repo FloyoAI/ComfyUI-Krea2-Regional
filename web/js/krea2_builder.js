@@ -61,9 +61,10 @@ function loraFiles(name) {
     if (all.includes(name)) return [name];
     const norm = (n) => n.replace(/\\/g, "/").toLowerCase();
     const want = norm(name);
-    const exact = all.find((n) => norm(n) === want) ??
-                  all.find((n) => norm(n) === want + ".safetensors");
-    if (exact) return [exact];
+    for (const file of [want, want + ".safetensors"]) {
+        const exact = all.filter((n) => norm(n) === file);
+        if (exact.length) return exact.slice(0, 2);
+    }
     if (MODEL_FILE.test(name)) return [name];
     if (want.includes("/")) return [];
     const stem = (n) => norm(n).split("/").pop().replace(/\.[^.]*$/, "");
@@ -77,22 +78,27 @@ function loraFiles(name) {
 function loraNames(inputs, prompt) {
     const names = [];
     const list = (v) => (Array.isArray(v) ? v : []);
-    const rows = (v) => names.push(...list(v).map((l) => l?.name || l?.label));
+    const rows = (v) => names.push(...list(v)
+        .filter((l) => l?.strength !== 0).map((l) => l?.name || l?.label));
     const tags = (text) => {
         for (const m of String(text ?? "").matchAll(
                 /<lora:([^:>]+?)(?::[-\d.]+)?>/gi))
             names.push(m[1]);
     };
+    // the text of an input, or the texts of the node that is wired into it
+    const texts = (v) => (Array.isArray(v)
+        ? Object.values(prompt[v[0]]?.inputs || {}) : [v])
+        .filter((t) => typeof t === "string");
     let state = null;
     try { state = JSON.parse(inputs.regions_data || "{}"); } catch (e) { /**/ }
+    const regions = list(state?.regions);
     rows(state?.base_loras);
-    for (const r of list(state?.regions)) { rows(r?.loras); tags(r?.desc); }
-    for (const text of [inputs.import_json, inputs.caption_json]) {
-        const wired = Array.isArray(text) ? prompt[text[0]]?.inputs : null;
-        for (const t of wired ? Object.values(wired) : [text])
-            if (typeof t === "string") tags(t);
-    }
-    for (const line of String(inputs.lora_map ?? "").split("\n"))
+    for (const r of regions) { rows(r?.loras); tags(r?.desc); }
+    for (const v of [inputs.base_prompt, inputs.background, inputs.caption_json])
+        texts(v).forEach(tags);
+    if (inputs.import_mode === "always" || !regions.length)
+        texts(inputs.import_json).forEach(tags);
+    for (const line of texts(inputs.lora_map).join("\n").split("\n"))
         if (line.includes("=>") && !line.trim().startsWith("#"))
             names.push(line.split("=>").slice(1).join("=>")
                 .replace(/@\s*[-\d.]+\s*$/, ""));
@@ -1179,7 +1185,7 @@ class Builder {
         let body = r.desc || "";
         if (r.rtype === "text" && r.text)
             body = `"${r.text}"` + (body ? " — " + body : "");
-        if (!body.trim()) body = "no prompt, not used";
+        if (!body.trim()) body = "no prompt";
         return `${i + 1}. ${body.slice(0, 26)}` + (lora ? `  ⚡${lora}` : "");
     }
 
@@ -1976,15 +1982,17 @@ function attachNormalBuilder(node, source) {
 // FLOYO: after Undo the canvas builds the node again with the same id, but
 // frontends before 1.61 leave the old node's editor on the screen. It looks
 // alive, and everything done in it is lost. Put the new editor in its place.
-const LAST_EDITOR = new Map();  // node id -> editor element last added for it
+const LAST_BUILDER = new Map();  // node id -> the Builder last added with it
 function showEditor(node) {
-    const host = node.k2b?.host;
-    if (!host) return;
-    const old = LAST_EDITOR.get(String(node.id))?.deref();
-    LAST_EDITOR.set(String(node.id), new WeakRef(host));
-    if (!old || old === host) return;
+    if (!node.k2b) return;
+    const old = LAST_BUILDER.get(String(node.id))?.deref();
+    LAST_BUILDER.set(String(node.id), new WeakRef(node));
+    if (!old || old === node) return;
     requestAnimationFrame(() => {
-        if (old.isConnected && !host.isConnected) old.replaceWith(host);
+        // a Builder with this id in another graph (a subgraph) is still in use
+        if (old.graph?.getNodeById(old.id) === old) return;
+        if (old.k2b.host.isConnected && !node.k2b.host.isConnected)
+            old.k2b.host.replaceWith(node.k2b.host);
     });
 }
 

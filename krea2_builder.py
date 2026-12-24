@@ -217,8 +217,10 @@ def _dedup_loras(entries):
 
 
 def _lora_name(row):
+    """The LoRA of a row, or "" when none is picked or its strength is 0."""
     name = str(row.get("name", "") or "").strip()
-    return "" if name.lower() == "none" else name
+    off = name.lower() == "none" or row.get("strength", 1.0) == 0
+    return "" if off else name
 
 
 def _entries(rows):
@@ -314,8 +316,14 @@ class Krea2RegionalBuilder:
             if cap is not None and (import_mode == "always"
                                     or not state["regions"]):
                 keep_brightness = state.get("bg_brightness")
+                # FLOYO: base LoRAs that are picked in the editor stay when a
+                # caption fills in the empty regions. They were thrown away.
+                picked = state["base_loras"] if import_mode != "always" else []
                 state, fields, base_extra = _caption_to_state(cap)
                 state = normalize_builder_state(state)
+                names = [row["name"] for row in picked]
+                state["base_loras"] = picked + [
+                    row for row in state["base_loras"] if row["name"] not in names]
                 if keep_brightness is not None:
                     state["bg_brightness"] = keep_brightness
                 imported = True
@@ -343,6 +351,14 @@ class Krea2RegionalBuilder:
                 "medium": medium,
             })]
 
+        # FLOYO: <lora:...> tags typed into these two boxes are base LoRAs, as
+        # they are in a caption. They went to the text encoder as plain text.
+        typed_loras = []
+        if "<lora:" in (base_prompt + background).lower():
+            base_prompt, tags = _extract_lora_tags(base_prompt)
+            background, more = _extract_lora_tags(background)
+            typed_loras = [{"name": n, "strength": s} for n, s in tags + more]
+
         # ---- background preview for the canvas (custom key: the frontend
         # draws it INSIDE the canvas; nothing renders under the node) ----
         if image is not None:
@@ -363,7 +379,7 @@ class Krea2RegionalBuilder:
             if not prompt or mask is None:
                 # FLOYO: a region that is left out takes its LoRAs with it
                 names = [n for n in map(_lora_name, r.get("loras") or []) if n]
-                names += [n for n, _ in tags]
+                names += [n for n, strength in tags if strength]
                 if names:
                     raise _lora_without_region(names, (
                         f"region {number} has no prompt. Type what is in "
@@ -437,7 +453,8 @@ class Krea2RegionalBuilder:
                 "the text). %d region(s) are active.",
                 skipped_empty, len(regions))
         base_loras = _dedup_loras(
-            _entries(state["base_loras"]) + list(extra_base_loras or []))
+            _entries(state["base_loras"]) + list(extra_base_loras or [])
+            + _entries(typed_loras))
 
         all_regions = list(prev_regions or []) + regions
         mask_batch = (torch.stack(masks) if masks

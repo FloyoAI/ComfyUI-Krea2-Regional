@@ -60,6 +60,10 @@ assert.deepEqual(files('gone.safetensors'), ['gone.safetensors'], 'a file name i
 assert.deepEqual(files('old/mychar.safetensors'), ['old/mychar.safetensors']);
 assert.deepEqual(files('old/mychar'), []);
 assert.deepEqual(files('nothing_like_it'), []);
+await app.ext.refreshComboInNodes(names('Eva.safetensors', 'eva.safetensors'));
+assert.deepEqual(files('EVA'), ['Eva.safetensors', 'eva.safetensors']);
+assert.deepEqual(files('eva.safetensors'), ['eva.safetensors']);
+await app.ext.refreshComboInNodes(names(...shared, ...own));
 console.log('PASS typed names');
 
 // ---- every LoRA of the Builder is named in the run, each once
@@ -105,9 +109,19 @@ prompt = {
         lora_map: '# note => nothing\nwizard => shared @ 0.8\nbase=>anna_v1.5\nno rule' } },
     2: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json: ['8', 0], lora_map: '' } },
     3: builder({ regions: [] }, { import_json: ['8', 0] }),
+    4: builder({ regions: [{ desc: 'a knight' }] }, { import_json: ['8', 0], import_mode: 'when empty' }),
+    5: builder({ regions: [{ desc: 'a knight' }] }, { import_json: ['8', 0], import_mode: 'always' }),
+    6: builder({ regions: [], base_loras: [{ name: 'shared.safetensors', strength: 0 }] },
+        { base_prompt: 'a duel <lora:mychar>', background: ['8', 0] }),
+    7: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json: '{}', lora_map: ['9', 0] } },
     8: { class_type: 'PrimitiveStringMultiline', inputs: { value: 'text <lora:softwater> text' } },
+    9: { class_type: 'PrimitiveStringMultiline', inputs: { value: '1 => mychar\n2 => shared @ 0.5' } },
 };
 await app.graphToPrompt();
+assert.deepEqual(named(prompt[4]), [], 'a caption that is not used names nothing');
+assert.deepEqual(named(prompt[5]), ['krea2_softwatercolor.safetensors']);
+assert.deepEqual(named(prompt[6]), ['mychar.safetensors', 'krea2_softwatercolor.safetensors'], 'strength 0 is off');
+assert.deepEqual(named(prompt[7]), ['mychar.safetensors', 'shared.safetensors']);
 assert.deepEqual(named(prompt[1]), ['mychar.safetensors', 'shared.safetensors', 'people/anna_v1.5.safetensors']);
 assert.deepEqual(named(prompt[2]), ['krea2_softwatercolor.safetensors']);
 assert.deepEqual(named(prompt[3]), ['krea2_softwatercolor.safetensors']);
@@ -160,30 +174,35 @@ for (const [typed, saved] of [['0', 0], ['-0.5', -0.5], ['0.8', 0.8], ['', 1]]) 
 console.log('PASS strength');
 
 // ---- a region without a prompt says so
-assert.equal(b.regionLabel({ desc: ' ' }, 0), '1. no prompt, not used');
+assert.equal(b.regionLabel({ desc: ' ' }, 0), '1. no prompt');
 assert.equal(b.regionLabel({ desc: 'a knight' }, 1), '2. a knight');
 assert.equal(b.regionLabel({ rtype: 'text', text: 'HELLO' }, 2), '3. "HELLO"');
 console.log('PASS region label');
 
 // ---- after Undo the new editor takes the place of the old one
 const screen = { shown: null };
-const host = (name) => ({ name, get isConnected() { return screen.shown === this; }, replaceWith(other) { screen.shown = other; } });
 const run = () => { const f = frames; frames = []; f.forEach((fn) => fn()); };
-const first = host('first'), second = host('second'), third = host('third');
-screen.shown = first;
-showEditor({ id: 5, k2b: { host: first } });
+const graph = { nodes: {}, getNodeById(id) { return this.nodes[id]; } };
+const add = (id, name, g = graph) => {
+    const host = { name, get isConnected() { return screen.shown === this; }, replaceWith(other) { screen.shown = other; } };
+    const node = { id, graph: g, k2b: { host } };
+    g.nodes[id] = node;
+    showEditor(node);
+    return host;
+};
+screen.shown = add(5, 'first');
 run();
-assert.equal(screen.shown, first);
-showEditor({ id: 5, k2b: { host: second } });   // Undo, the old frontend keeps the first editor
+assert.equal(screen.shown.name, 'first');
+add(5, 'second');                               // Undo, the old frontend keeps the first editor
 run();
-assert.equal(screen.shown, second);
-showEditor({ id: 5, k2b: { host: third } });    // Undo, the new frontend shows the new one itself
-screen.shown = third;
+assert.equal(screen.shown.name, 'second');
+screen.shown = add(5, 'third');                 // Undo, the new frontend shows the new one itself
 run();
-assert.equal(screen.shown, third);
-showEditor({ id: 6, k2b: { host: host('other node') } });
+assert.equal(screen.shown.name, 'third');
+add(6, 'other id');
+add(5, 'in a subgraph', { nodes: {}, getNodeById(id) { return this.nodes[id]; } });
 showEditor({ id: 7 });
 run();
-assert.equal(screen.shown, third, 'another node must not take the place');
+assert.equal(screen.shown.name, 'third', 'a node that is in use keeps its editor');
 console.log('PASS Undo');
 console.log('\nAll Floyo builder tests passed.');
