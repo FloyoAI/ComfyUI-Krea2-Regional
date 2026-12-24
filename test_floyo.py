@@ -3,9 +3,11 @@ module.
 
 Run:  COMFYUI_PATH=/path/to/ComfyUI python test_floyo.py
 """
+import json
 import os
 import sys
 import tempfile
+import types
 
 sys.path.insert(0, os.environ.get("COMFYUI_PATH", os.path.expanduser("~/ComfyUI")))
 import utils.extra_config  # noqa: F401  as ComfyUI does, before another "utils"
@@ -19,13 +21,15 @@ import comfy.model_base
 import comfy.model_patcher
 import comfy.ops
 import comfy.patcher_extension
-import comfy.sd
 import comfy.supported_models
+import comfy.utils
 import folder_paths
 from comfy.patcher_extension import WrappersMP
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import caption_utils as cap
+import ideogram_bridge
+import krea2_builder
 import krea2_detailer as kd
 import krea2_regional as kr
 
@@ -86,7 +90,10 @@ STYLES = {
     "base_model.model. (fal)": lambda n: "base_model.model." + n,
     "transformer.": lambda n: "transformer." + n,
     "lora_transformer_": lambda n: "lora_transformer_" + under(n),
+    "no prefix": lambda n: n,
     "no prefix, diffusers": lambda n: theirs[n],
+    "lora_unet_, diffusers": lambda n: "lora_unet_" + under(theirs[n]),
+    "lora_transformer_, diffusers": lambda n: "lora_transformer_" + under(theirs[n]),
     "transformer., diffusers": lambda n: "transformer." + theirs[n],
     "diffusion_model., diffusers": lambda n: "diffusion_model." + theirs[n],
     "base_model.model., diffusers": lambda n: "base_model.model." + theirs[n],
@@ -150,44 +157,136 @@ for i, (style, naming) in enumerate(STYLES.items()):
 assert torch.equal(picture(), plain), "a run must leave nothing in the model"
 print(f"1) {len(STYLES)} ways to name the layers, one picture: ok")
 
-# ---- ComfyUI's own loader (used by the Regional Detailer) reads them as well
+# ---- the Regional Detailer finds the same layers
+def load(name):
+    return comfy.utils.load_torch_file(os.path.join(folder, name), safe_load=True)
+
+
 for i, style in enumerate(STYLES):
-    sd = cap._load_lora_file(os.path.join(folder, f"style{i}.safetensors"))
-    m = comfy.sd.load_lora_for_models(patcher(base), None, sd, 1.0, 0.0)[0]
+    m = kr._apply_to_whole_picture(patcher(base), load(f"style{i}.safetensors"), 1.0, style)
     assert len(m.patches) == len(LAYERS), f"{style}: {len(m.patches)} layers"
-print("2) ComfyUI's loader finds every layer of every file: ok")
+print("2) the Regional Detailer finds every layer of every file: ok")
+
 
 # ---- a LoRA that changes nothing stops the run
-other = {"diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight": torch.ones(4, 8),
-         "diffusion_model.double_blocks.0.img_attn.qkv.lora_B.weight": torch.ones(8, 4)}
-safetensors.torch.save_file(other, os.path.join(folder, "flux.safetensors"))
-raises(lambda: picture("flux.safetensors"), 'LoRA "flux.safetensors"', "Krea 2")
-loha = {f"diffusion_model.blocks.0.attn.wq.hada_{k}": torch.ones(4, 4)
-        for k in ("w1_a", "w1_b", "w2_a", "w2_b")}
-safetensors.torch.save_file(loha, os.path.join(folder, "loha.safetensors"))
-raises(lambda: picture("loha.safetensors"), "normal LoRA or LoKr")
-# only layers that cannot be masked: used globally, or left out on request
-only_time = {k: v for k, v in cap._load_lora_file(
-    os.path.join(folder, "style0.safetensors")).items() if ".tmlp." in k}
-safetensors.torch.save_file(only_time, os.path.join(folder, "time.safetensors"))
+def save(name, sd):
+    safetensors.torch.save_file(sd, os.path.join(folder, name))
+
+
+save("flux.safetensors", {
+    "diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight": torch.ones(4, 8),
+    "diffusion_model.double_blocks.0.img_attn.qkv.lora_B.weight": torch.ones(8, 4)})
+save("loha.safetensors", {f"diffusion_model.blocks.0.attn.wq.hada_{k}": torch.ones(4, 4)
+                          for k in ("w1_a", "w1_b", "w2_a", "w2_b")})
+# another model whose layers have the same diffusers names, but another size
+save("qwen.safetensors", {
+    "transformer.transformer_blocks.0.attn.to_q.lora_A.weight": torch.ones(4, 48),
+    "transformer.transformer_blocks.0.attn.to_q.lora_B.weight": torch.ones(48, 4)})
+save("qwen_lokr.safetensors", {
+    "transformer.transformer_blocks.0.attn.to_q.lokr_w1": torch.ones(4, 4),
+    "transformer.transformer_blocks.0.attn.to_q.lokr_w2": torch.ones(12, 12)})
+for name in ("flux", "loha", "qwen", "qwen_lokr"):
+    raises(lambda: picture(name + ".safetensors"), f'LoRA "{name}.safetensors"',
+           "no layer that fits Krea 2")
+# only layers that cannot be masked: used for the whole picture, or an error
+save("time.safetensors", {k: v for k, v in load("style0.safetensors").items()
+                          if ".tmlp." in k})
 assert not torch.equal(picture("time.safetensors"), plain)
-assert torch.equal(picture("time.safetensors", unmaskable_layers="skip"), plain)
+raises(lambda: picture("time.safetensors", unmaskable_layers="skip"),
+       "left out here")
 print("3) a LoRA without a usable layer is an error: ok")
 
 # ---- LoRA names
-files = ["mychar.safetensors", "a/hero.safetensors", "b/hero.safetensors",
-         "styles\\watercolor.safetensors", "detail_v1.safetensors",
-         "detail_v2.safetensors"]
-folder_paths.get_filename_list = lambda kind: files
-assert cap._resolve_lora_name("MyChar") == "mychar.safetensors"
-assert cap._resolve_lora_name("styles/watercolor") == files[3]
-assert cap._resolve_lora_name("a/hero.safetensors") == "a/hero.safetensors"
-raises(lambda: cap._resolve_lora_name("gone.safetensors"),
-       'LoRA "gone.safetensors" was not found', "models/loras")
+names = ["mychar.safetensors", "a/hero.safetensors", "b/hero.safetensors",
+         "styles\\watercolor.safetensors", "styles/savanna.safetensors",
+         "detail_v1.safetensors", "detail_v2.safetensors", "Eva.safetensors",
+         "eva.safetensors", "only/here.safetensors", "anna_v1.safetensors",
+         "people/anna_v1.5.safetensors"]
+folder_paths.get_filename_list = lambda kind: names
+for typed, file in {
+        "MyChar": "mychar.safetensors", "styles/watercolor": names[3],
+        "a/hero.safetensors": "a/hero.safetensors", "savan": names[4],
+        "eva.safetensors": "eva.safetensors", "Eva.safetensors": "Eva.safetensors",
+        "anna_v1.5": "people/anna_v1.5.safetensors",
+        "anna_v1": "anna_v1.safetensors"}.items():
+    assert cap._resolve_lora_name(typed) == file, typed
+for typed in ("gone.safetensors", "gone",
+              "anna.safetensors",         # not savanna, not anna_v1
+              "old/here.safetensors", "here.safetensors", "old/here"):
+    raises(lambda: cap._resolve_lora_name(typed),
+           f'LoRA "{typed}" was not found', "models/loras")
 raises(lambda: cap._resolve_lora_name("hero"),
        "a/hero.safetensors, b/hero.safetensors")
 raises(lambda: cap._resolve_lora_name("detail"), "more than one file")
 print("4) missing and ambiguous LoRA names are errors: ok")
+
+# ---- a LoRA that is blocked for the team, named in a text only
+names[:] = ["style0.safetensors", "time.safetensors"]
+floyo = types.ModuleType("floyo")
+floyo.floyo = types.SimpleNamespace(restricted_open_source_filenames=["style0.safetensors"])
+before = {k: sys.modules.get(k) for k in ("floyo", "floyo.floyo")}
+sys.modules.update({"floyo": floyo, "floyo.floyo": floyo.floyo})
+raises(lambda: cap._load_lora_entry("style0", 1.0), "blocked for your team")
+assert cap._load_lora_entry("time", 1.0)["label"] == "time.safetensors"
+floyo.floyo.restricted_open_source_filenames = None
+assert cap._load_lora_entry("style0", 1.0)["label"] == "style0.safetensors"
+for k, v in before.items():
+    sys.modules.pop(k)
+    if v is not None:
+        sys.modules[k] = v
+print("5) a LoRA that is blocked for the team stops the run: ok")
+assert not cap._LORA_SD_CACHE, "no team's LoRA stays in memory"
+
+
+# ---- Builder and Ideogram node: no region is dropped together with its LoRA
+class Clip:
+    def tokenize(self, text):
+        return text
+
+    def encode_from_tokens_scheduled(self, tokens):
+        return [[torch.zeros(1, 2, CFG["txtlayers"] * CFG["txtdim"]), {}]]
+
+
+def builder(regions, **kw):
+    a = dict(clip=Clip(), width=64, height=64, grow_px=0, feather_px=0,
+             base_prompt="", background="", aesthetics="", lighting="",
+             medium="", region_append="", import_mode="when empty",
+             regions_data=json.dumps({"regions": regions}), layout_in_base="off")
+    return krea2_builder.Krea2RegionalBuilder().build(**{**a, **kw})["result"][0]
+
+
+row = [{"name": "style0.safetensors", "strength": 1.0}]
+box = {"x": 0, "y": 0, "w": 0.5, "h": 1}
+good = {**box, "desc": "a knight", "loras": row}
+assert len(builder([good, {**box, "desc": ""}])) == 1, "an empty box alone is fine"
+raises(lambda: builder([good, {**box, "desc": "", "loras": row}]),
+       "style0.safetensors", "region 2 has no prompt")
+raises(lambda: builder([{**box, "desc": "<lora:style0:0.8>"}]),
+       '"style0"', "region 1 has no prompt")
+raises(lambda: builder([{**good, "w": 0.001}]), "region 1 is too small")
+
+
+def caption(*elements):
+    return json.dumps({"compositional_deconstruction": {"elements": list(elements)}})
+
+
+placed = {"type": "obj", "desc": "a knight", "bbox": [0, 0, 1000, 500]}
+unplaced = {"type": "obj", "desc": "a wizard <lora:style0>"}
+raises(lambda: builder([], import_json=caption(placed, unplaced)), "has no box")
+
+
+def ideogram(cap_json, lora_map=""):
+    return ideogram_bridge.Krea2RegionsFromIdeogram().build(
+        Clip(), cap_json, 64, 64, 0, 0, "normalized", "yx", lora_map,
+        True, True, False, "", "", "")[0]
+
+
+assert ideogram(caption(placed), "KNIGHT => style0 @ 0.5")[0]["loras"][0]["strength"] == 0.5
+raises(lambda: ideogram(caption(placed), "wizard => style0"), 'rule "wizard" fits no region')
+raises(lambda: ideogram(caption(placed), "2 => style0"), 'rule "2" fits no region')
+raises(lambda: ideogram("just a text", "* => style0"), 'rule "*" fits no region')
+raises(lambda: ideogram(caption(placed, unplaced)), "has no box")
+print("6) a LoRA never disappears with its region: ok")
 
 # ---- Regional Detailer: the LoRA is used, and one that does not fit is an error
 used = []
@@ -208,8 +307,7 @@ kd.nodes.common_ksampler = sample
 
 def detail(lora):
     region = {"cond": region_cond[0][0], "mask": left, "loras": [
-        {"sd": cap._load_lora_file(os.path.join(folder, lora)), "strength": 1.0,
-         "label": lora}]}
+        {"sd": load(lora), "strength": 1.0, "label": lora}]}
     kd.Krea2RegionalDetailer().detail(
         torch.zeros(1, 64, 64, 3), patcher(base), Vae, [region], 0, 1, 1.0,
         "euler", "simple", 0.2, detail_size=256, detail_target="full region")
@@ -219,7 +317,8 @@ detail("style2.safetensors")   # fal's names
 detail("style5.safetensors")   # diffusers names
 assert used == [len(LAYERS)] * 2, used
 raises(lambda: detail("flux.safetensors"), 'LoRA "flux.safetensors"')
-print("5) Regional Detailer uses the LoRA or stops: ok")
+raises(lambda: detail("qwen.safetensors"), 'LoRA "qwen.safetensors"')
+print("7) Regional Detailer uses the LoRA or stops: ok")
 
 # ---- a bf16 file with some float32 layers, as krea2_turbo_bf16 is
 mixed = krea2(torch.bfloat16)
@@ -248,51 +347,112 @@ assert forward(kr._cast_mixed_weights(patcher(mixed))).isfinite().all()
 quantized = krea2()
 quantized.model_config.quant_config = {"mixed_ops": True}
 assert kr._cast_mixed_weights(patcher(quantized)).force_cast_weights is False
-print("6) bf16 file with float32 layers runs, quantized files untouched: ok")
+print("8) bf16 file with float32 layers runs, quantized files untouched: ok")
 
-# ---- adaptive masks: ComfyUI copies the options for every model call
-def sample_run(m, steps=(1.0, 0.8, 0.6, 0.4), stop_after=None):
-    """The model calls of one sampling run, with the options made the way
-    comfy.samplers makes them. -> the output of the last step"""
+# ---- a whole sampling run, with the options made the way comfy.samplers does it
+def sample_run(m, c, steps=(1.0, 0.8, 0.6, 0.4), stop_after=None, negative=None,
+               noise=None):
+    """-> the output of the last step. negative: the conditioning of the calls
+    for the negative prompt, which ComfyUI can make on their own."""
+    lock = m.model_options.get("sampler_post_cfg_function", [])
     m.patch_model(device_to="cpu")
     try:
         for t in steps[:stop_after]:
-            to = comfy.patcher_extension.merge_nested_dicts(
-                {}, m.model_options["transformer_options"], copy_dict1=False)
-            to["cond_or_uncond"] = [0]
-            comfy.patcher_extension.add_wrapper_with_key(
-                WrappersMP.DIFFUSION_MODEL, kr.BUNDLE_KEY, kr._diffusion_wrapper, to)
-            with torch.no_grad():
-                out = base.diffusion_model(x, torch.tensor([t]), adapt_cond,
-                                           transformer_options=to)
+            for rows, ctx in (([0], c), ([1], negative))[:2 if negative is not None else 1]:
+                to = comfy.patcher_extension.merge_nested_dicts(
+                    {}, m.model_options["transformer_options"], copy_dict1=False)
+                to["cond_or_uncond"] = rows
+                comfy.patcher_extension.add_wrapper_with_key(
+                    WrappersMP.DIFFUSION_MODEL, kr.BUNDLE_KEY, kr._diffusion_wrapper, to)
+                with torch.no_grad():
+                    got = base.diffusion_model(x if noise is None else noise,
+                                               torch.tensor([t]), ctx,
+                                               transformer_options=to)
+                if rows == [0]:
+                    out = got
+                else:
+                    sample_run.negative = got
+            for hook in lock:
+                out = hook({"denoised": out, "sigma": torch.tensor([t]), "model": base})
         return out
     finally:
         m.unpatch_model()
         m.cleanup()   # ComfyUI calls it when sampling ends, also after an error
 
 
-def adaptive(mode):
-    global adapt_cond
-    loras = kr.Krea2LoRA().build("style0.safetensors", 1.0)[0]
-    regions = kr.Krea2RegionalPrompt().build(region_cond, left, loras)[0]
-    m, c = kr.Krea2ApplyRegional().apply(
-        patcher(base), cond, regions, restrict_img_attn=False, adaptive_masks=mode,
-        region_lock_strength=0.0)
-    adapt_cond = c[0][0]
-    return m
+def apply(regions, base_loras=None, **kw):
+    a = dict(restrict_img_attn=False, adaptive_masks="off", region_lock_strength=0.0)
+    m, c = kr.Krea2ApplyRegional().apply(patcher(base), cond, regions,
+                                         base_loras=base_loras, **{**a, **kw})
+    return m, c[0][0]
 
 
-off, refine, free = (sample_run(adaptive(mode)) for mode in
+def lora(name, strength=1.0):
+    return kr.Krea2LoRA().build(name, strength)[0]
+
+
+def region(mask, loras=None, prev=None, c=region_cond):
+    return kr.Krea2RegionalPrompt().build(c, mask, loras, prev)[0]
+
+
+# two LoRAs with layers that can be masked only
+save("first.safetensors", {k: v for k, v in load("style0.safetensors").items()
+                           if ".blocks." in k})
+save("second.safetensors", {k: torch.randn_like(v) * 0.2 for k, v in
+                            load("first.safetensors").items()})
+
+# ---- adaptive masks: ComfyUI copies the options for every model call
+one = region(left, lora("first.safetensors"))
+off, refine, free = (sample_run(*apply(one, adaptive_masks=mode)) for mode in
                      ("off", "refine boxes", "free (ignore boxes)"))
 assert not torch.equal(off, refine), '"refine boxes" must do something'
 assert not torch.equal(off, free), '"free (ignore boxes)" must do something'
-m = adaptive("refine boxes")
-assert torch.equal(sample_run(m), refine) and torch.equal(sample_run(m), refine)
-sample_run(m, stop_after=1)   # a run that the user stopped
-assert torch.equal(sample_run(m), refine), "a stopped run must leave nothing behind"
-print("7) adaptive masks work, and every run starts fresh: ok")
+m, c = apply(one, adaptive_masks="refine boxes")
+assert torch.equal(sample_run(m, c), refine) and torch.equal(sample_run(m, c), refine)
+# a negative prompt of the same length, in calls of its own
+negative = torch.randn_like(c)
+assert torch.equal(sample_run(m, c, negative=negative), refine)
+assert torch.equal(sample_run.negative, base.diffusion_model(
+    x, torch.tensor([0.4]), negative, transformer_options={})), "it must run clean"
+print("9) adaptive masks work, also with separate calls for the negative prompt: ok")
 
-# ---- the LoRA cache stays small
-assert cap._LORA_CACHE_BYTES <= 2 << 30 and cap._LORA_CACHE_MAX <= 8
-print("8) LoRA cache limit: ok")
+# ---- nothing of a run stays, also when it was stopped
+m, c = apply(one, adaptive_masks="refine boxes", region_lock_strength=1.0,
+             region_lock_start=0.0, region_lock_end=1.0)
+first = sample_run(m, c)
+sample_run(m, c, stop_after=1, noise=torch.randn_like(x))
+assert torch.equal(sample_run(m, c), first), "a stopped run must leave nothing behind"
+assert not kr._ADD_CACHE and not m.model_options["transformer_options"][kr.BUNDLE_KEY]["_rt"]
+print("10) every run starts fresh and leaves nothing on the GPU: ok")
+
+# ---- the main case: two characters, each LoRA in its own half
+right = 1.0 - left
+
+
+def two(l, r):
+    regions = region(right, lora(r) if r else None,
+                     region(left, lora(l) if l else None))
+    return sample_run(*apply(regions, restrict_img_attn=True))
+
+
+A, B = "first.safetensors", "second.safetensors"
+none, a, b, ab, ba = two(None, None), two(A, None), two(None, B), two(A, B), two(B, A)
+L, R = (..., slice(0, 8)), (..., slice(8, 16))
+close = lambda p, q: (p - q).abs().max() < 1e-4
+assert not close(a[L], none[L]) and close(a[R], none[R]), "LoRA A only on the left"
+assert not close(b[R], none[R]) and close(b[L], none[L]), "LoRA B only on the right"
+assert close(ab[L], a[L]) and close(ab[R], b[R]), "both, each in its own half"
+assert not close(ba[L], ab[L]) and not close(ba[R], ab[R]), "swapped is another picture"
+print("11) two LoRAs, each in its own region: ok")
+
+# ---- base LoRAs: the whole file is used, and once
+nothing = region(left)
+assert not torch.equal(sample_run(*apply(nothing, lora("time.safetensors"))),
+                       sample_run(*apply(nothing)))
+raises(lambda: apply(nothing, lora("time.safetensors"), base_loras_exclude_regions=True),
+       "left out here")
+both = krea2_builder._dedup_loras(
+    krea2_builder._entries([{"name": "style0", "strength": 0.4}]) + lora("style0.safetensors"))
+assert [e["strength"] for e in both] == [0.4], "the same LoRA from two places counts once"
+print("12) base LoRAs: ok")
 print("\nall floyo tests passed")

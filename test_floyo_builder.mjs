@@ -9,7 +9,7 @@ const file = path.join(import.meta.dirname, 'web/js/krea2_builder.js');
 let src = fs.readFileSync(file, 'utf8');
 src = src.replace('const { app } = await import("../../scripts/app.js");', 'const app = globalThis.__testApp;');
 src = src.replace('const { api } = await import("../../scripts/api.js");', 'const api = globalThis.__testApi;');
-src += '\nglobalThis.__t = { Builder, loraList, loraFile, showEditor };\n';
+src += '\nglobalThis.__t = { Builder, loraList, loraFiles, showEditor, forget: () => { LORA_LIST = null; } };\n';
 
 class El {
     constructor(tag) { this.tag = tag; this.style = {}; this.children = []; this.events = {}; this.textContent = ''; }
@@ -22,6 +22,7 @@ const names = (...n) => ({ LoraLoader: { input: { required: { lora_name: [n, {}]
 const shared = ['shared.safetensors', 'krea2_softwatercolor.safetensors', 'detail_v1.safetensors', 'detail_v2.safetensors'];
 const own = ['mychar.safetensors', 'people/anna_v1.5.safetensors'];
 const fetched = [];
+let server = {};
 let prompt = {};
 let frames = [];
 const app = {
@@ -34,10 +35,11 @@ const sandbox = {
     window: { LiteGraph: { registered_node_types: { LoraLoader: { nodeData: names(...shared, ...own).LoraLoader } } } },
     requestAnimationFrame: (fn) => frames.push(fn),
     __testApp: app,
-    __testApi: { fetchApi: async (url) => { fetched.push(url); return { ok: true, json: async () => names('fallback.safetensors') }; } },
+    __testApi: { fetchApi: async (url) => { fetched.push(url); return { ok: true, json: async () => server }; } },
 };
 vm.runInNewContext(src, sandbox, { filename: 'krea2_builder.js' });
-const { Builder, loraList, loraFile, showEditor } = sandbox.__t;
+const { Builder, loraList, loraFiles, showEditor, forget } = sandbox.__t;
+const files = (name) => [...loraFiles(name)];
 
 const builder = (state, extra = {}) => ({ class_type: 'Krea2RegionalBuilder',
     inputs: { regions_data: typeof state === 'string' ? state : JSON.stringify(state), ...extra } });
@@ -49,12 +51,15 @@ assert.equal(fetched.length, 0, 'the list is in memory, no request is needed');
 console.log('PASS the Builder lists a team\'s own LoRAs');
 
 // ---- a name means the same file as in caption_utils._resolve_lora_name
-assert.equal(loraFile('MyChar'), 'mychar.safetensors');
-assert.equal(loraFile('people\\anna_v1.5.safetensors'), 'people/anna_v1.5.safetensors');
-assert.equal(loraFile('anna_v1.5'), 'people/anna_v1.5.safetensors');
-assert.equal(loraFile('softwater'), 'krea2_softwatercolor.safetensors');
-assert.equal(loraFile('detail'), null, 'two files fit');
-assert.equal(loraFile('gone.safetensors'), null);
+assert.deepEqual(files('MyChar'), ['mychar.safetensors']);
+assert.deepEqual(files('people\\anna_v1.5.safetensors'), ['people/anna_v1.5.safetensors']);
+assert.deepEqual(files('anna_v1.5'), ['people/anna_v1.5.safetensors']);
+assert.deepEqual(files('softwater'), ['krea2_softwatercolor.safetensors']);
+assert.deepEqual(files('detail'), ['detail_v1.safetensors', 'detail_v2.safetensors'], 'two files fit: the run has to see both');
+assert.deepEqual(files('gone.safetensors'), ['gone.safetensors'], 'a file name is never replaced by a similar one');
+assert.deepEqual(files('old/mychar.safetensors'), ['old/mychar.safetensors']);
+assert.deepEqual(files('old/mychar'), []);
+assert.deepEqual(files('nothing_like_it'), []);
 console.log('PASS typed names');
 
 // ---- every LoRA of the Builder is named in the run, each once
@@ -78,8 +83,8 @@ const before = JSON.stringify([prompt[3], prompt[4], prompt[6]]);
 const res = await app.graphToPrompt('graph');
 assert.equal(res.output, prompt);
 assert.deepEqual(app.args, ['graph']);
-assert.deepEqual(named(prompt[1]), ['krea2_softwatercolor.safetensors', 'gone.safetensors', 'mychar.safetensors',
-    'shared.safetensors', 'people/anna_v1.5.safetensors']);
+assert.deepEqual(named(prompt[1]), ['krea2_softwatercolor.safetensors', 'detail_v1.safetensors', 'detail_v2.safetensors',
+    'gone.safetensors', 'mychar.safetensors', 'shared.safetensors', 'people/anna_v1.5.safetensors']);
 assert.equal(prompt[1].inputs.width, 1024);
 assert.deepEqual(named(prompt['7:2']), ['mychar.safetensors']);
 assert.equal(JSON.stringify([prompt[3], prompt[4], prompt[6]]), before, 'other nodes stay as they are');
@@ -94,12 +99,43 @@ for (const id of [1, 2, 3, 4, 5]) assert.deepEqual(named(prompt[id]), []);
 assert.deepEqual(named(prompt[9]), ['mychar.safetensors'], 'one broken Builder must not hide the others');
 console.log('PASS broken data does not stop a run');
 
+// ---- names in the texts of the other node, and in a text that is wired in
+prompt = {
+    1: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json: '{"desc":"a wizard <lora:mychar:0.9>"}',
+        lora_map: '# note => nothing\nwizard => shared @ 0.8\nbase=>anna_v1.5\nno rule' } },
+    2: { class_type: 'Krea2RegionsFromIdeogram', inputs: { caption_json: ['8', 0], lora_map: '' } },
+    3: builder({ regions: [] }, { import_json: ['8', 0] }),
+    8: { class_type: 'PrimitiveStringMultiline', inputs: { value: 'text <lora:softwater> text' } },
+};
+await app.graphToPrompt();
+assert.deepEqual(named(prompt[1]), ['mychar.safetensors', 'shared.safetensors', 'people/anna_v1.5.safetensors']);
+assert.deepEqual(named(prompt[2]), ['krea2_softwatercolor.safetensors']);
+assert.deepEqual(named(prompt[3]), ['krea2_softwatercolor.safetensors']);
+assert.deepEqual(named(prompt[8]), []);
+console.log('PASS names inside texts');
+
 // ---- a refresh of the canvas brings new uploads
 await app.ext.refreshComboInNodes(names(...shared, ...own, 'new_upload.safetensors'));
-assert.equal(loraFile('new_upload'), 'new_upload.safetensors');
+assert.deepEqual(files('new_upload'), ['new_upload.safetensors']);
 await app.ext.refreshComboInNodes({ LoraLoader: { input: { required: { lora_name: ['COMBO', { options: ['v3.safetensors'] }] } } } });
 assert.deepEqual([...await loraList()], ['v3.safetensors']);
 console.log('PASS refresh');
+
+// ---- without the list in memory it comes from the server, in either form
+const inMemory = sandbox.window.LiteGraph;
+sandbox.window.LiteGraph = undefined;
+for (const lora_name of [[['a.safetensors']], ['COMBO', { options: ['a.safetensors'] }]]) {
+    forget();
+    server = { LoraLoader: { input: { required: { lora_name } } } };
+    assert.deepEqual([...await loraList()], ['a.safetensors']);
+}
+forget();
+server = {};
+assert.deepEqual([...await loraList()], []);
+assert(fetched.length >= 3);
+sandbox.window.LiteGraph = inMemory;
+await app.ext.refreshComboInNodes(names('v3.safetensors'));
+console.log('PASS list from the server');
 
 // ---- buttons that cannot work on Floyo are gone
 const b = Object.create(Builder.prototype);
@@ -112,6 +148,22 @@ for (const label of ['Caption', 'Grab BG']) assert(!labels.includes(label), labe
 const cells = b.loraRow(b.state.base_loras, 0, () => {});
 assert.equal(cells.children.map((e) => e.textContent).join(''), '✕', 'LoRA row: name, strength, remove');
 console.log('PASS buttons');
+
+// ---- strength: 0 is off, not 1
+const strength = cells.children[1];
+for (const [typed, saved] of [['0', 0], ['-0.5', -0.5], ['0.8', 0.8], ['', 1]]) {
+    strength.value = typed;
+    strength.onchange();
+    assert.equal(b.state.base_loras[0].strength, saved, `typed "${typed}"`);
+    assert.equal(Number(strength.value), saved, 'the field shows what is used');
+}
+console.log('PASS strength');
+
+// ---- a region without a prompt says so
+assert.equal(b.regionLabel({ desc: ' ' }, 0), '1. no prompt, not used');
+assert.equal(b.regionLabel({ desc: 'a knight' }, 1), '2. a knight');
+assert.equal(b.regionLabel({ rtype: 'text', text: 'HELLO' }, 2), '3. "HELLO"');
+console.log('PASS region label');
 
 // ---- after Undo the new editor takes the place of the old one
 const screen = { shown: null };

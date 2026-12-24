@@ -175,17 +175,18 @@ from collections import OrderedDict as _OrderedDict
 
 _LORA_SD_CACHE: "_OrderedDict[tuple, dict]" = _OrderedDict()
 
-# Evicting a LoRA means re-reading hundreds of MB from disk on the next run
-# that wants it, which shows up as slow "prep" time. Override via environment:
-#   KREA2_LORA_CACHE_MAX  (entries, default 8)
-#   KREA2_LORA_CACHE_GB   (total size, default 2)
-# FLOYO: was 24 entries and 12 GB. Our workers are shared and this cache is
-# outside ComfyUI's memory management, so it stays small.
+# Bounds are generous by default: evicting a LoRA means re-reading hundreds
+# of MB from disk on the next run that wants it, which shows up as slow
+# "prep" time. Override via environment if RAM is tight:
+#   KREA2_LORA_CACHE_MAX  (entries, default 24)
+#   KREA2_LORA_CACHE_GB   (total size, default 0)
+# FLOYO: off by default (was 12 GB). Our workers serve one team after another,
+# and nothing would take a team's LoRAs out of this cache in between.
 import os as _os
 
-_LORA_CACHE_MAX = max(int(_os.environ.get("KREA2_LORA_CACHE_MAX", 8)), 1)
+_LORA_CACHE_MAX = max(int(_os.environ.get("KREA2_LORA_CACHE_MAX", 24)), 1)
 _LORA_CACHE_BYTES = int(
-    float(_os.environ.get("KREA2_LORA_CACHE_GB", 2)) * (1 << 30))
+    float(_os.environ.get("KREA2_LORA_CACHE_GB", 0)) * (1 << 30))
 
 
 def _sd_nbytes(sd):
@@ -352,77 +353,62 @@ def normalize_builder_state(raw):
     return out
 
 
-# FLOYO: how a trainer starts a layer name -> how ComfyUI's LoRA loader starts
-# it. The Regional Detailer loads LoRAs with that loader, so a file must have
-# names it knows. "base_model.model." is what fal's Krea 2 trainer writes.
-_LORA_NAME_STARTS = (
-    ("base_model.model.", "diffusion_model."),
-    ("transformer.", "diffusion_model."),
-    ("model.", "diffusion_model."),
-    ("lora_transformer_", "lora_unet_"),
-)
-
-
-def _comfy_lora_name(key: str) -> str:
-    for theirs, ours in _LORA_NAME_STARTS:
-        if key.startswith(theirs):
-            return ours + key[len(theirs):]
-    return key
-
-
-def _load_lora_file(path: str):
-    """Read a LoRA file, with layer names that ComfyUI knows."""
-    import comfy.utils
-
-    sd = comfy.utils.load_torch_file(path, safe_load=True)
-    return {_comfy_lora_name(k): v for k, v in sd.items()}
-
-
-def _lora_does_not_fit(label: str):
-    """FLOYO: the error for a LoRA that would change nothing. Such a LoRA was
-    skipped with a line in the server log, and the run "succeeded"."""
-    return ValueError(
-        f'LoRA "{label}" has no layer that can be used on Krea 2, so it would '
-        "change nothing. Pick a LoRA that was trained for Krea 2 and saved as "
-        "a normal LoRA or LoKr.")
+_MODEL_FILE_ENDS = (".safetensors", ".sft", ".pt", ".pth", ".ckpt", ".bin")
 
 
 def _resolve_lora_name(name: str):
-    """Fuzzy-match a tag/rule name against files in models/loras."""
+    """Find the file in models/loras that a name means.
+
+    FLOYO: a file name or a path has to be exact. A short name (typed in a tag
+    or a rule) may stand for the one file it fits. Everything else is an error:
+    it was skipped with a line in the server log, or a file with a similar name
+    was taken, and the run "succeeded" with the wrong picture."""
     import folder_paths
 
     candidates = folder_paths.get_filename_list("loras")
+    if name in candidates:
+        return name
     norm = name.replace("\\", "/").lower()
-    stems = {}
-    for c in candidates:
-        cl = c.replace("\\", "/").lower()
-        if cl == norm or cl == norm + ".safetensors":
-            return c
-        stem = cl.rsplit("/", 1)[-1].rsplit(".", 1)[0]
-        stems.setdefault(stem, []).append(c)
-    base = norm.rsplit("/", 1)[-1].rsplit(".", 1)[0]
-    if base in stems and len(stems[base]) == 1:
-        return stems[base][0]
-    subs = [c for c in candidates if base in c.replace("\\", "/").lower()]
-    if len(subs) == 1:
-        return subs[0]
-    # FLOYO: this returned None and the LoRA was skipped with a line in the
-    # server log, so the run "succeeded" with a picture without the LoRA.
-    fits = stems.get(base) or subs
+    files = {c.replace("\\", "/").lower(): c for c in candidates}
+    for exact in (norm, norm + ".safetensors"):
+        if exact in files:
+            return files[exact]
+    fits = []
+    if "/" not in norm and not norm.endswith(_MODEL_FILE_ENDS):
+        fits = [c for f, c in files.items()
+                if f.rsplit("/", 1)[-1].rsplit(".", 1)[0] == norm]
+        fits = fits or [c for f, c in files.items() if norm in f]
+    if len(fits) == 1:
+        return fits[0]
     if fits:
         shown = ", ".join(fits[:5]) + (", ..." if len(fits) > 5 else "")
         raise ValueError(f'LoRA "{name}" fits more than one file: {shown}. '
-                         "Pick the one you want from the LoRA list.")
-    raise ValueError(f'LoRA "{name}" was not found. Pick it again from the '
-                     "LoRA list. If it is your own LoRA, check that the file "
-                     "is still in models/loras in your files.")
+                         "Use the full file name.")
+    raise ValueError(f'LoRA "{name}" was not found. Check the name, or pick '
+                     "the LoRA from the list in the Regional Builder. A LoRA "
+                     "of your own must be in models/loras in your files.")
+
+
+def _check_team_may_use(file: str):
+    """FLOYO: a team can block model files. Floyo checks the file names of a
+    run before it starts, but it cannot see a name inside a text (a <lora:...>
+    tag, lora_map, a caption that is made during the run). So check it here."""
+    try:
+        from floyo import floyo
+    except ImportError:  # not Floyo's ComfyUI
+        return
+    if file.replace("\\", "/").rsplit("/", 1)[-1] in (
+            getattr(floyo, "restricted_open_source_filenames", None) or ()):
+        raise ValueError(f'LoRA "{file}" is blocked for your team.')
 
 
 def _load_lora_entry(name: str, strength: float):
     """-> {"sd", "strength", "label"} (Krea2ApplyRegional's format)."""
     import folder_paths
+    import comfy.utils
 
     resolved = _resolve_lora_name(name)
+    _check_team_may_use(resolved)
     import os
 
     path = folder_paths.get_full_path_or_raise("loras", resolved)
@@ -436,27 +422,33 @@ def _load_lora_entry(name: str, strength: float):
         # evict stale entries for this file (edited/replaced on disk)
         for k in [k for k in _LORA_SD_CACHE if k[0] == path]:
             del _LORA_SD_CACHE[k]
-        sd = _load_lora_file(path)
-        _LORA_SD_CACHE[key] = sd
-        _cache_evict()
+        sd = comfy.utils.load_torch_file(path, safe_load=True)
+        if _LORA_CACHE_BYTES > 0:
+            _LORA_SD_CACHE[key] = sd
+            _cache_evict()
     else:
         _LORA_SD_CACHE.move_to_end(key)
     return {"sd": sd, "strength": strength,
             "label": resolved, "path": path}
 
 
-def _loras_for_region(idx0, desc, inline_tags, rules):
-    """Merge inline tags + matching lora_map rules for one region."""
+def _lora_without_region(names, why: str):
+    """FLOYO: the error for LoRAs whose region will not be in the picture."""
+    shown = ", ".join(f'"{n}"' for n in names)
+    return ValueError(f"LoRA {shown} would change nothing: {why}")
+
+
+def _loras_for_region(idx0, desc, inline_tags, rules, used):
+    """Merge inline tags + matching lora_map rules for one region. The rules
+    that match are added to `used`."""
     picked = list(inline_tags)
     low = (desc or "").lower()
-    for matcher, name, strength in rules:
-        if matcher == "*":
+    for rule in rules:
+        matcher, name, strength = rule
+        if (matcher == "*" or (int(matcher) == idx0 + 1 if matcher.isdigit()
+                               else matcher.lower() in low)):
             picked.append((name, strength))
-        elif matcher.isdigit():
-            if int(matcher) == idx0 + 1:
-                picked.append((name, strength))
-        elif matcher.lower() in low:
-            picked.append((name, strength))
+            used.add(rule)
     out, seen = [], set()
     for name, strength in picked:
         key = (name.lower(), strength)

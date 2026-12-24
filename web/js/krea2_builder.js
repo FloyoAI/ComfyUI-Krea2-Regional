@@ -41,9 +41,8 @@ async function loraList(force, defs) {
         try {
             const r = await api.fetchApi(
                 "/object_info/LoraLoader?" + Date.now());
-            const j = await r.json();
-            list = j?.LoraLoader?.input?.required?.lora_name?.[0] ?? [];
-        } catch (e) { list = []; }
+            list = r.ok ? lorasOfNormalLoader(await r.json()) : null;
+        } catch (e) { list = null; }
     }
     // only overwrite the cache if we actually got something, so a transient
     // fetch failure on refresh doesn't wipe a good list
@@ -52,62 +51,74 @@ async function loraList(force, defs) {
     return LORA_LIST;
 }
 
-// The LoRA file that a name in the Builder means: the same match as
-// _resolve_lora_name in caption_utils.py. null when none or several fit.
-function loraFile(name) {
-    const norm = (n) => n.replace(/\\/g, "/").toLowerCase();
-    const stem = (n) => norm(n).split("/").pop().replace(/\.[^.]*$/, "");
+const MODEL_FILE = /\.(safetensors|sft|pt|pth|ckpt|bin)$/i;
+
+// The LoRA files that a name can mean, by the rules of _resolve_lora_name in
+// caption_utils.py. When a short name fits several files, two of them are
+// enough for the run to stop and name them.
+function loraFiles(name) {
     const all = LORA_LIST || [];
-    const want = norm(name), base = stem(name);
-    const exact = all.find((n) => norm(n) === want ||
-                                  norm(n) === want + ".safetensors");
-    if (exact) return exact;
-    const same = all.filter((n) => stem(n) === base);
-    const fits = same.length ? same : all.filter((n) => norm(n).includes(base));
-    return fits.length === 1 ? fits[0] : null;
+    if (all.includes(name)) return [name];
+    const norm = (n) => n.replace(/\\/g, "/").toLowerCase();
+    const want = norm(name);
+    const exact = all.find((n) => norm(n) === want) ??
+                  all.find((n) => norm(n) === want + ".safetensors");
+    if (exact) return [exact];
+    if (MODEL_FILE.test(name)) return [name];
+    if (want.includes("/")) return [];
+    const stem = (n) => norm(n).split("/").pop().replace(/\.[^.]*$/, "");
+    const same = all.filter((n) => stem(n) === want);
+    return (same.length ? same : all.filter((n) => norm(n).includes(want)))
+        .slice(0, 2);
 }
 
-// Every LoRA file that a Builder uses: its rows and the <lora:...> tags typed
-// into a region prompt.
-function builderLoraFiles(regionsData) {
-    let state = null;
-    try { state = JSON.parse(regionsData || "{}"); } catch (e) { /* empty */ }
+// Every LoRA name that a node of this pack holds inside a text: the rows of the
+// Builder, lora_map rules, and <lora:...> tags, also in a text that is wired in.
+function loraNames(inputs, prompt) {
+    const names = [];
     const list = (v) => (Array.isArray(v) ? v : []);
-    const names = list(state?.base_loras).map((l) => l?.name);
-    for (const r of list(state?.regions)) {
-        names.push(...list(r?.loras).map((l) => l?.name));
-        for (const m of String(r?.desc || "").matchAll(
+    const rows = (v) => names.push(...list(v).map((l) => l?.name || l?.label));
+    const tags = (text) => {
+        for (const m of String(text ?? "").matchAll(
                 /<lora:([^:>]+?)(?::[-\d.]+)?>/gi))
             names.push(m[1]);
+    };
+    let state = null;
+    try { state = JSON.parse(inputs.regions_data || "{}"); } catch (e) { /**/ }
+    rows(state?.base_loras);
+    for (const r of list(state?.regions)) { rows(r?.loras); tags(r?.desc); }
+    for (const text of [inputs.import_json, inputs.caption_json]) {
+        const wired = Array.isArray(text) ? prompt[text[0]]?.inputs : null;
+        for (const t of wired ? Object.values(wired) : [text])
+            if (typeof t === "string") tags(t);
     }
-    const files = new Set();
-    for (const n of names) {
-        const name = String(n || "").trim();
-        if (!name || name.toLowerCase() === "none") continue;
-        const file = loraFile(name) ??
-            (/\.(safetensors|pt|pth|ckpt|bin)$/i.test(name) ? name : null);
-        if (file) files.add(file);
-    }
-    return [...files];
+    for (const line of String(inputs.lora_map ?? "").split("\n"))
+        if (line.includes("=>") && !line.trim().startsWith("#"))
+            names.push(line.split("=>").slice(1).join("=>")
+                .replace(/@\s*[-\d.]+\s*$/, ""));
+    return names.map((n) => String(n || "").trim())
+        .filter((n) => n && n.toLowerCase() !== "none");
 }
 
 // FLOYO: Floyo fetches a run's files, and checks a team's model rules, by the
-// values that are a file name on their own. The Builder keeps its LoRA names
-// inside regions_data, so a team's own LoRA never reached the run. Name each
-// LoRA once more in an input of its own. The node does not declare these
-// inputs, so ComfyUI skips them.
+// values that are a file name on their own. These nodes keep LoRA names inside
+// texts, so a team's own LoRA never reached the run. Name each LoRA once more
+// in an input of its own. The nodes do not declare these inputs, so ComfyUI
+// skips them.
 const graphToPrompt = app.graphToPrompt;
 app.graphToPrompt = async function (...args) {
     const res = await graphToPrompt.apply(this, args);
     try {
-        const builders = Object.values(res?.output || {}).filter(
-            (n) => n?.class_type === "Krea2RegionalBuilder" &&
-                   typeof n.inputs?.regions_data === "string");
-        if (builders.length) await loraList();
-        for (const n of builders)
-            builderLoraFiles(n.inputs.regions_data).forEach((file, i) => {
-                n.inputs["floyo_lora_" + (i + 1)] = file;
-            });
+        const prompt = res?.output || {};
+        const ours = Object.values(prompt).filter((n) =>
+            ["Krea2RegionalBuilder", "Krea2RegionsFromIdeogram"]
+                .includes(n?.class_type) && n.inputs);
+        if (ours.length) await loraList();
+        for (const n of ours)
+            [...new Set(loraNames(n.inputs, prompt).flatMap(loraFiles))]
+                .forEach((file, i) => {
+                    n.inputs["floyo_lora_" + (i + 1)] = file;
+                });
     } catch (e) {
         console.error("[Krea2Regional] could not name the LoRA files", e);
     }
@@ -1168,6 +1179,7 @@ class Builder {
         let body = r.desc || "";
         if (r.rtype === "text" && r.text)
             body = `"${r.text}"` + (body ? " — " + body : "");
+        if (!body.trim()) body = "no prompt, not used";
         return `${i + 1}. ${body.slice(0, 26)}` + (lora ? `  ⚡${lora}` : "");
     }
 
@@ -1553,8 +1565,7 @@ class Builder {
             const known = !inp.value ||
                 (LORA_LIST || []).includes(inp.value);
             inp.style.borderColor = known ? "#3a3a3a" : "#a05050";
-            inp.title = known ? "" : "no exact file match — " +
-                "fuzzy matching will try stems/substrings";
+            inp.title = known ? "" : "not a file in the LoRA list";
         };
         const pick = (n) => {
             inp.value = n;
@@ -1591,7 +1602,11 @@ class Builder {
                        { type: "number", step: "0.05",
                          value: list[idx].strength ?? 1.0 });
         num.onchange = () => {
-            list[idx].strength = parseFloat(num.value) || 1.0; onchange();
+            // FLOYO: 0 turns a LoRA off. It was taken for "no number" and ran
+            // at 1.0 while the field showed 0.
+            const v = parseFloat(num.value);
+            num.value = list[idx].strength = Number.isFinite(v) ? v : 1.0;
+            onchange();
         };
         // FLOYO: no LoRA info button, see __init__.py.
         const del = el("button", S.btn, { textContent: "✕" });

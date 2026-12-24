@@ -7,19 +7,26 @@ What this fork changes on top of 1.2.1. Each place in the code is marked `FLOYO`
 ### LoRAs
 
 - Read LoRAs that use the diffusers layer names, and LoRAs from fal's Krea 2 trainer. They had no effect.
-- Stop the run with a clear message when a LoRA is not found, when its name fits several files, or when none of its layers can be used on Krea 2. Such a LoRA was skipped with a line in the server log. This covers the Builder, the plain nodes, the Ideogram node and the Regional Detailer.
+- Stop the run with a clear message when a LoRA would change nothing. It was skipped with a line in the server log, and the run succeeded without it. This covers a LoRA that is not found, that fits several files or that was trained for another model, a region with a LoRA but no prompt, a `lora_map` rule that fits no region, and a LoRA tag on a part of a caption without a box.
+- A file name or a path has to be exact. A LoRA that was deleted is no longer replaced by one with a similar name. A short name in a tag may still stand for the one file it fits.
+- Refuse a LoRA that is blocked for the team, also when its name is only in a text.
+- Use all layers of a base LoRA. The layers that cannot be limited to a region were left out.
+- Count a base LoRA once when it is picked in the Builder and wired into `extra_base_loras`. It was applied twice.
+- Do not keep LoRA files in memory after a run (was up to 12 GB), because our workers serve one team after another.
 
 ### Regional Builder
 
-- List a team's own LoRAs, and name every LoRA file in the run on its own (`floyo_lora_1`, ...), so that Floyo fetches the file and applies the team's model rules.
+- List a team's own LoRAs, and name every LoRA file in the run on its own (`floyo_lora_1`, ...), so that Floyo fetches the file and checks the team's model rules. The same goes for "Krea2 Regions from Ideogram JSON".
+- LoRA strength 0 turns a LoRA off. It ran at 1.0 while the field showed 0.
+- Mark a region without a prompt in the list.
 - Keep the editor working after Undo on frontends before 1.61.
 - Leave out what cannot work on Floyo: the Caption and Grab BG buttons and the LoRA info panel. The pack adds no HTTP route.
 
 ### Apply Regional
 
 - Make `adaptive_masks` work. ComfyUI copies the run's data for every model call, so what the first steps learned was lost, and "refine boxes" (the default) and "free (ignore boxes)" gave the same picture as "off" (upstream issue #3).
+- Leave nothing of a run behind for the next one, also when it was stopped (masks, the Region Lock snapshot).
 - Run `krea2_turbo_bf16` in the default memory mode. It stopped with "mat1 and mat2 must have the same dtype".
-- Keep at most 2 GB of LoRA files in memory (was 12 GB), because our workers are shared.
 
 ## 1.2.1 — 2026-11-05
 

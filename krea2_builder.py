@@ -26,10 +26,12 @@ import torch
 try:
     from .caption_utils import (_encode, _extract_lora_tags, normalize_builder_state,
                                   _load_lora_entry, _loads_caption,
+                                  _lora_without_region,
                                   _poly_mask, _rect_mask)
 except ImportError:  # standalone (tests)
     from caption_utils import (_encode, _extract_lora_tags, normalize_builder_state,
                                  _load_lora_entry, _loads_caption,
+                                 _lora_without_region,
                                  _poly_mask, _rect_mask)
 
 
@@ -61,6 +63,10 @@ def _caption_to_state(cap):
                                 "w": x1 - x0, "h": y1 - y0, "desc": desc,
                                 "rtype": rtype, "text": text, "loras": loras})
                 continue
+        if tags:
+            raise _lora_without_region([n for n, _ in tags], (
+                "its part of the caption has no box or no description. Add "
+                "them, or pick the LoRA in the Builder."))
         if desc or text:
             base_extra.append(_region_prompt_text(rtype, text, desc))
 
@@ -210,11 +216,16 @@ def _dedup_loras(entries):
     return out
 
 
+def _lora_name(row):
+    name = str(row.get("name", "") or "").strip()
+    return "" if name.lower() == "none" else name
+
+
 def _entries(rows):
     out = []
     for r in rows or []:
-        name = str(r.get("name", "") or "").strip()
-        if not name or name.lower() == "none":
+        name = _lora_name(r)
+        if not name:
             continue
         try:
             strength = float(r.get("strength", 1.0))
@@ -343,16 +354,22 @@ class Krea2RegionalBuilder:
         # ---- regions ----
         regions, masks, region_texts, placed = [], [], [], []
         skipped_empty = 0
-        for r in state["regions"]:
+        for number, r in enumerate(state["regions"], 1):
             desc, tags = _extract_lora_tags(str(r.get("desc", "") or ""))
             rtype = r.get("rtype", "obj")
             text = str(r.get("text", "") or "").strip()
             prompt = _region_prompt_text(rtype, text, desc.strip())
-            if not prompt:
-                skipped_empty += 1
-                continue
             mask = _region_mask(r, width, height, grow_px, feather_px)
-            if mask is None:
+            if not prompt or mask is None:
+                # FLOYO: a region that is left out takes its LoRAs with it
+                names = [n for n in map(_lora_name, r.get("loras") or []) if n]
+                names += [n for n, _ in tags]
+                if names:
+                    raise _lora_without_region(names, (
+                        f"region {number} has no prompt. Type what is in "
+                        "that region, or remove the LoRA." if not prompt else
+                        f"region {number} is too small. Draw it larger."))
+                skipped_empty += not prompt
                 continue
             loras = _dedup_loras(
                 _entries(r.get("loras")) + _entries(
